@@ -485,3 +485,19 @@ export function useMyAssignedTeams() {
     queryFn: () => fetchApi('/my-assigned-teams'),
   });
 }
+
+// ============ COLLEGE HOSTING INQUIRIES ============
+export function useCollegeInquiries() {
+  return useQuery({
+    queryKey: ['college-inquiries'],
+    queryFn: () => fetchApi('/admin/college-inquiries'),
+  });
+}
+export function useUpdateCollegeInquiry() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, status }: { id: string; status: string }) =>
+      fetchApi(`/admin/college-inquiries/${id}`, { method: 'PUT', body: JSON.stringify({ status }) }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['college-inquiries'] }),
+  });
+}

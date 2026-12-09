@@ -3,6 +3,8 @@ import { render, screen } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { ProtectedRoute } from "@/components/auth/ProtectedRoute";
 import RoleRedirect from "@/pages/RoleRedirect";
+import Login from "@/pages/auth/Login";
+import Signup from "@/pages/auth/Signup";
 import * as AuthContext from "@/contexts/AuthContext";
 
 function renderWithAuth(
@@ -60,9 +62,44 @@ describe("Auth routing and role guards", () => {
     vi.restoreAllMocks();
   });
 
-  it("redirects unauthenticated users to /login", () => {
+  it("renders public landing page at / for unauthenticated visitors", () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue({
+      ok: true,
+      json: async () => ({ hackathons: [], stats: { total_hackathons: 0, active_hackathons: 0, total_teams: 0, total_students: 0 } }),
+    } as Response);
     renderWithAuth({ user: null, role: null }, "/");
-    expect(screen.getByText("Login Page")).toBeInTheDocument();
+    expect(screen.getAllByText(/BrainO HackVerse/i).length).toBeGreaterThan(0);
+    expect(screen.getByText(/How We Conduct National & Campus Hackathons/i)).toBeInTheDocument();
+    expect(screen.getByText(/Benefits for Colleges & Students/i)).toBeInTheDocument();
+    expect(screen.getByText(/Want to Conduct a Hackathon at Your College/i)).toBeInTheDocument();
+  });
+
+  it("renders sticky header and Back to Home options on Login and Signup pages", () => {
+    vi.spyOn(AuthContext, "useAuth").mockReturnValue({
+      user: null,
+      session: null,
+      role: null,
+      roleApproved: false,
+      loading: false,
+      signUp: vi.fn(),
+      signIn: vi.fn(),
+      signOut: vi.fn(),
+    });
+
+    const { unmount } = render(
+      <MemoryRouter initialEntries={["/login"]}>
+        <Login />
+      </MemoryRouter>
+    );
+    expect(screen.getAllByText(/Back to Home/i).length).toBeGreaterThan(0);
+    unmount();
+
+    render(
+      <MemoryRouter initialEntries={["/signup"]}>
+        <Signup />
+      </MemoryRouter>
+    );
+    expect(screen.getAllByText(/Back to Home/i).length).toBeGreaterThan(0);
   });
 
   it("redirects admin from / to /admin", () => {

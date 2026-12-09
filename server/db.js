@@ -38,7 +38,15 @@ const db = new sqlite3.Database(dbPath, (err) => {
                 'ALTER TABLE hackathons ADD COLUMN registration_deadline DATETIME',
                 'ALTER TABLE hackathons ADD COLUMN marks_visible INTEGER NOT NULL DEFAULT 0',
                 'ALTER TABLE hackathons ADD COLUMN feedback_visible INTEGER NOT NULL DEFAULT 1',
-                'ALTER TABLE hackathons ADD COLUMN phase_scores_visible INTEGER NOT NULL DEFAULT 0'
+                'ALTER TABLE hackathons ADD COLUMN phase_scores_visible INTEGER NOT NULL DEFAULT 0',
+                "ALTER TABLE phases ADD COLUMN slot_type TEXT NOT NULL DEFAULT 'submission_phase'",
+                'ALTER TABLE phases ADD COLUMN assigned_jury_ids TEXT',
+                'ALTER TABLE hackathons ADD COLUMN communication_url TEXT',
+                "ALTER TABLE hackathons ADD COLUMN communication_label TEXT DEFAULT 'Join Hackathon Discord'",
+                'ALTER TABLE hackathons ADD COLUMN resources_json TEXT',
+                'ALTER TABLE teams ADD COLUMN manual_score REAL',
+                'ALTER TABLE teams ADD COLUMN manual_rank INTEGER',
+                'ALTER TABLE teams ADD COLUMN admin_adjustment_note TEXT'
             ];
 
             let pending = migrations.length;

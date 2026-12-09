@@ -5,13 +5,15 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { Badge } from "@/components/ui/badge";
-import { Plus, Pencil, Trash2 } from "lucide-react";
+import { Plus, Pencil, Trash2, Wand2, FileSpreadsheet, Download, Upload } from "lucide-react";
 import { motion } from "framer-motion";
-import { useState } from "react";
-import { useHackathons, useCreateHackathon, useUpdateHackathon } from "@/hooks/useData";
+import { useState, useRef } from "react";
+import { useNavigate } from "react-router-dom";
+import { useHackathons, useCreateHackathon, useUpdateHackathon, usePhases } from "@/hooks/useData";
 import { fetchApi } from "@/integrations/api";
 import { toast } from "sonner";
 import { useQueryClient } from "@tanstack/react-query";
+import { downloadSampleScheduleXlsx, parseScheduleFile, normalizeDbPhaseToSlot } from "@/lib/scheduleUtils";
 import {
   Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger,
 } from "@/components/ui/dialog";
@@ -21,10 +23,15 @@ import {
 } from "@/components/ui/alert-dialog";
 
 export default function AdminHackathons() {
+  const navigate = useNavigate();
   const { data: hackathons, isLoading } = useHackathons();
+  const { data: allPhases } = usePhases();
   const createHackathon = useCreateHackathon();
   const updateHackathon = useUpdateHackathon();
   const qc = useQueryClient();
+  const scheduleInputRef = useRef<HTMLInputElement>(null);
+  const [scheduleTargetHack, setScheduleTargetHack] = useState<any>(null);
+  const [applyingSchedule, setApplyingSchedule] = useState(false);
   const [open, setOpen] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
   const [deleteId, setDeleteId] = useState<string | null>(null);
@@ -186,6 +193,45 @@ export default function AdminHackathons() {
       toast.success(currentlyActive ? "Hackathon deactivated" : "Hackathon activated");
     } catch (err: any) {
       toast.error(err.message);
+    }
+  };
+
+  const handleDownloadHackSchedule = (hack: any) => {
+    const hackPhases = (allPhases || [])
+      .filter((p: any) => p.hackathon_id === hack.id)
+      .map((p: any, idx: number) => normalizeDbPhaseToSlot(p, idx));
+    downloadSampleScheduleXlsx(hack.name, hackPhases);
+    toast.success(`Downloaded schedule sheet for "${hack.name}"`);
+  };
+
+  const handleQuickScheduleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !scheduleTargetHack) return;
+    setApplyingSchedule(true);
+    try {
+      const { slots, errors } = await parseScheduleFile(file);
+      if (slots.length === 0) {
+        toast.error(errors[0] || "No valid slots found in file.");
+        return;
+      }
+      if (errors.length > 0) {
+        toast.error(errors[0]);
+        return;
+      }
+      await fetchApi(`/admin/hackathons/${scheduleTargetHack.id}/apply-schedule`, {
+        method: "POST",
+        body: JSON.stringify({ slots, replace_existing: true, sync_hackathon_dates: true }),
+      });
+      qc.invalidateQueries({ queryKey: ["hackathons"] });
+      qc.invalidateQueries({ queryKey: ["phases"] });
+      qc.invalidateQueries({ queryKey: ["my-assigned-teams"] });
+      toast.success(`Schedule applied to "${scheduleTargetHack.name}" across all areas! 🎉`);
+    } catch (err: any) {
+      toast.error(err.message || "Failed to apply schedule");
+    } finally {
+      setApplyingSchedule(false);
+      setScheduleTargetHack(null);
+      if (scheduleInputRef.current) scheduleInputRef.current.value = "";
     }
   };
 
@@ -358,25 +404,31 @@ export default function AdminHackathons() {
   return (
     <DashboardLayout>
       <div className="space-y-6">
-        <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} className="flex items-center justify-between">
+        <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h1 className="text-2xl font-bold">Hackathons</h1>
             <p className="text-muted-foreground text-sm">Create and manage hackathon events.</p>
           </div>
-          <Dialog open={open} onOpenChange={(v) => { setOpen(v); if (!v) resetForm(); }}>
-            <DialogTrigger asChild>
-              <Button className="bg-gradient-to-r from-primary to-neon-blue hover:opacity-90 text-primary-foreground rounded-xl gap-2">
-                <Plus className="h-4 w-4" /> New Hackathon
-              </Button>
-            </DialogTrigger>
-            <DialogContent className="glass-card max-w-xl">
-              <DialogHeader>
-                <DialogTitle>Create Hackathon</DialogTitle>
-              </DialogHeader>
-              {renderCreateForm()}
-            </DialogContent>
-          </Dialog>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="outline" onClick={() => navigate("/admin/setup-wizard")} className="rounded-xl gap-2">
+              <Wand2 className="h-4 w-4 text-primary" /> Step-by-Step Setup Wizard
+            </Button>
+            <Dialog open={open} onOpenChange={(v) => { setOpen(v); if (!v) resetForm(); }}>
+              <DialogTrigger asChild>
+                <Button className="bg-gradient-to-r from-primary to-neon-blue hover:opacity-90 text-primary-foreground rounded-xl gap-2">
+                  <Plus className="h-4 w-4" /> New Hackathon
+                </Button>
+              </DialogTrigger>
+              <DialogContent className="glass-card max-w-xl">
+                <DialogHeader>
+                  <DialogTitle>Create Hackathon</DialogTitle>
+                </DialogHeader>
+                {renderCreateForm()}
+              </DialogContent>
+            </Dialog>
+          </div>
         </motion.div>
+        <input ref={scheduleInputRef} type="file" accept=".xlsx,.xls,.csv" onChange={handleQuickScheduleUpload} className="hidden" />
 
         {isLoading ? (
           <div className="flex justify-center py-12">
@@ -401,7 +453,25 @@ export default function AdminHackathons() {
                         {" • "}Max {hack.max_team_size} members/team
                       </p>
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <Button variant="outline" size="sm" className="rounded-xl gap-1.5 text-xs" onClick={() => handleDownloadHackSchedule(hack)}>
+                        <Download className="h-3.5 w-3.5" /> Schedule Doc
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={applyingSchedule}
+                        className="rounded-xl gap-1.5 text-xs"
+                        onClick={() => {
+                          setScheduleTargetHack(hack);
+                          scheduleInputRef.current?.click();
+                        }}
+                      >
+                        <Upload className="h-3.5 w-3.5" /> Upload Schedule
+                      </Button>
+                      <Button variant="outline" size="sm" className="rounded-xl gap-1.5 text-xs" onClick={() => navigate(`/admin/setup-wizard?hackathonId=${hack.id}`)}>
+                        <Wand2 className="h-3.5 w-3.5 text-primary" /> Wizard
+                      </Button>
                       <Badge
                         variant="outline"
                         className={`cursor-pointer ${hack.is_active ? "status-completed" : "status-pending"}`}

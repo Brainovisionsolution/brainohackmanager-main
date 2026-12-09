@@ -13,6 +13,7 @@ import {
 import { motion, AnimatePresence } from "framer-motion";
 import { useState, useMemo } from "react";
 import { useMyAssignedTeams, useCreateEvaluation, useHackathons } from "@/hooks/useData";
+import { isEvaluableSlot } from "@/lib/scheduleUtils";
 import { API_URL } from "@/integrations/api";
 import { useQueryClient } from "@tanstack/react-query";
 import { useAuth } from "@/contexts/AuthContext";
@@ -129,15 +130,17 @@ function PhaseEvalForm({ team, phase, onSaved, isLocked }: EvalFormProps) {
   const alreadyEvaluated = !!phase.evaluation;
 
   const handleSave = async (rejectSubmission = false) => {
-    if (!phase.submission) return toast.error("No submission from this team for this phase.");
     if (isLocked) return toast.error("Results are locked. Evaluations disabled.");
+    if (rejectSubmission && !phase.submission) {
+      return toast.error("Cannot reject when no online submission exists.");
+    }
     if (rejectSubmission && !feedback.trim()) {
       return toast.error("Please provide feedback explaining why the submission is rejected.");
     }
     setSaving(true);
     try {
       await createEval.mutateAsync({
-        submission_id: phase.submission.id,
+        ...(phase.submission?.id ? { submission_id: phase.submission.id } : { team_id: team.team_id }),
         phase_id: phase.id,
         scores_json: scores,
         total_score: rejectSubmission ? 0 : total,
@@ -150,6 +153,7 @@ function PhaseEvalForm({ team, phase, onSaved, isLocked }: EvalFormProps) {
           : `✅ Evaluation saved for ${team.team_name} — ${phase.name}`
       );
       qc.invalidateQueries({ queryKey: ["my-assigned-teams"] });
+      qc.invalidateQueries({ queryKey: ["leaderboard"] });
       onSaved();
     } catch (e: any) {
       toast.error(e.message || "Failed to save evaluation");
@@ -158,31 +162,38 @@ function PhaseEvalForm({ team, phase, onSaved, isLocked }: EvalFormProps) {
     }
   };
 
-  if (!phase.submission) {
-    return (
-      <div className="flex items-center gap-2 p-3 rounded-xl bg-background/20 border border-border/20">
-        <Circle className="h-4 w-4 text-muted-foreground" />
-        <p className="text-sm text-muted-foreground">No submission yet for this phase.</p>
-      </div>
-    );
-  }
+  const isDirectVisit = !phase.submission || phase.submission.status === "onsite";
 
   return (
     <div className="space-y-4 p-4 rounded-xl bg-background/20 border border-border/20">
-      {/* Submission content */}
-      <div className="space-y-2">
-        <div className="flex items-center justify-between">
-          <Label className="text-xs text-muted-foreground flex items-center gap-1">
-            <FileText className="h-3 w-3" /> Submission
-          </Label>
-          {phase.submission.status === "rejected" && (
-            <Badge variant="outline" className="bg-destructive/15 text-destructive border-destructive/30 text-[10px]">
-              Rejected (Awaiting Resubmission)
-            </Badge>
-          )}
+      {/* Submission content or Direct Visit notice */}
+      {isDirectVisit ? (
+        <div className="flex items-center justify-between gap-2 p-3 rounded-xl bg-cyan-500/10 border border-cyan-500/30">
+          <div className="flex items-center gap-2">
+            <Users className="h-4 w-4 text-cyan-400 shrink-0" />
+            <div>
+              <p className="text-xs font-semibold text-cyan-300">Direct Team Visit / On-Site Evaluation</p>
+              <p className="text-[11px] text-muted-foreground">
+                No online submission uploaded yet — you can directly evaluate and submit marks for this slot.
+              </p>
+            </div>
+          </div>
         </div>
-        <SubmissionDataView rawJson={phase.submission.submission_data} taskSchema={phase.task_schema} />
-      </div>
+      ) : (
+        <div className="space-y-2">
+          <div className="flex items-center justify-between">
+            <Label className="text-xs text-muted-foreground flex items-center gap-1">
+              <FileText className="h-3 w-3" /> Submission
+            </Label>
+            {phase.submission.status === "rejected" && (
+              <Badge variant="outline" className="bg-destructive/15 text-destructive border-destructive/30 text-[10px]">
+                Rejected (Awaiting Resubmission)
+              </Badge>
+            )}
+          </div>
+          <SubmissionDataView rawJson={phase.submission.submission_data} taskSchema={phase.task_schema} />
+        </div>
+      )}
 
       {/* Already evaluated banner */}
       {alreadyEvaluated && (
@@ -241,7 +252,7 @@ function PhaseEvalForm({ team, phase, onSaved, isLocked }: EvalFormProps) {
           <Send className="h-4 w-4" />
           {saving ? "Saving..." : isLocked ? "Results Locked" : alreadyEvaluated ? "Update Evaluation" : "Submit Evaluation"}
         </Button>
-        {!isLocked && (
+        {!isLocked && phase.submission && phase.submission.status !== "onsite" && (
           <Button
             type="button"
             variant="outline"
@@ -264,9 +275,9 @@ function TeamCard({ team }: { team: any }) {
   const [activePhase, setActivePhase] = useState<string | null>(null);
   const isLocked = !!team.results_locked;
 
-  const submittedPhases = (team.phases || []).filter((p: any) => p.submission);
-  const evaluatedPhases = (team.phases || []).filter((p: any) => p.evaluation);
-  const pendingPhases = submittedPhases.filter((p: any) => !p.evaluation);
+  const evaluablePhases = (team.phases || []).filter((p: any) => isEvaluableSlot(p) || p.submission || p.evaluation);
+  const evaluatedPhases = evaluablePhases.filter((p: any) => p.evaluation);
+  const pendingPhases = evaluablePhases.filter((p: any) => !p.evaluation);
 
   return (
     <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} className="rounded-2xl border border-border/40 bg-background/30 overflow-hidden">
@@ -286,13 +297,13 @@ function TeamCard({ team }: { team: any }) {
         </div>
         <div className="flex items-center gap-2 shrink-0">
           {pendingPhases.length > 0 && (
-            <Badge variant="outline" className="status-pending text-xs">{pendingPhases.length} pending</Badge>
+            <Badge variant="outline" className="status-pending text-xs">{pendingPhases.length} to score</Badge>
           )}
           {evaluatedPhases.length > 0 && (
             <Badge variant="outline" className="status-completed text-xs">{evaluatedPhases.length} done</Badge>
           )}
-          {submittedPhases.length === 0 && (
-            <Badge variant="outline" className="text-xs text-muted-foreground">No submissions</Badge>
+          {evaluablePhases.length === 0 && (
+            <Badge variant="outline" className="text-xs text-muted-foreground">No slots</Badge>
           )}
           {expanded ? <ChevronUp className="h-4 w-4 text-muted-foreground" /> : <ChevronDown className="h-4 w-4 text-muted-foreground" />}
         </div>
@@ -323,10 +334,12 @@ function TeamCard({ team }: { team: any }) {
               )}
 
               {/* Phase tabs */}
-              {(team.phases || []).length > 0 ? (
+              {(team.phases || []).filter((p: any) => isEvaluableSlot(p) || p.submission || p.evaluation).length > 0 ? (
                 <div className="space-y-3">
                   <div className="flex gap-1.5 flex-wrap">
-                    {team.phases.map((p: any) => {
+                    {team.phases
+                      .filter((p: any) => isEvaluableSlot(p) || p.submission || p.evaluation)
+                      .map((p: any) => {
                       const hasSubmission = !!p.submission;
                       const hasEval = !!p.evaluation;
                       return (
@@ -398,7 +411,7 @@ export default function JuryEvaluations() {
 
   const totalPending = useMemo(() =>
     (teams || []).reduce((sum: number, t: any) =>
-      sum + (t.phases || []).filter((p: any) => p.submission && !p.evaluation).length, 0),
+      sum + (t.phases || []).filter((p: any) => isEvaluableSlot(p) && !p.evaluation).length, 0),
     [teams]);
 
   if (isLoading) {

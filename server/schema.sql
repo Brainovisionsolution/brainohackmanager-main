@@ -44,6 +44,9 @@ CREATE TABLE IF NOT EXISTS hackathons (
     marks_visible INTEGER NOT NULL DEFAULT 0,
     feedback_visible INTEGER NOT NULL DEFAULT 1,
     phase_scores_visible INTEGER NOT NULL DEFAULT 0,
+    communication_url TEXT,
+    communication_label TEXT DEFAULT 'Join Hackathon Discord',
+    resources_json TEXT,
     created_by TEXT,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -65,6 +68,9 @@ CREATE TABLE IF NOT EXISTS teams (
     hackathon_id TEXT NOT NULL,
     domain_id TEXT,
     name TEXT NOT NULL,
+    manual_score REAL,
+    manual_rank INTEGER,
+    admin_adjustment_note TEXT,
     created_by TEXT,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY(hackathon_id) REFERENCES hackathons(id) ON DELETE CASCADE,
@@ -100,6 +106,8 @@ CREATE TABLE IF NOT EXISTS phases (
     is_active INTEGER NOT NULL DEFAULT 0,
     sort_order INTEGER NOT NULL DEFAULT 0,
     task_schema TEXT, -- JSON string storing required submission fields [{label, type, required}]
+    slot_type TEXT NOT NULL DEFAULT 'submission_phase', -- 'ceremony' | 'submission_phase' | 'mentoring' | 'evaluation' | 'break'
+    assigned_jury_ids TEXT, -- JSON array of jury user_ids assigned to this slot
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY(hackathon_id) REFERENCES hackathons(id) ON DELETE CASCADE
 );
@@ -231,4 +239,19 @@ CREATE TABLE IF NOT EXISTS password_resets (
     used INTEGER NOT NULL DEFAULT 0,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS college_hackathon_requests (
+    id TEXT PRIMARY KEY,
+    college_name TEXT NOT NULL,
+    contact_name TEXT NOT NULL,
+    email TEXT NOT NULL,
+    phone TEXT,
+    proposed_title TEXT NOT NULL,
+    preferred_date DATETIME,
+    expected_participants INTEGER DEFAULT 100,
+    domains_interest TEXT,
+    message TEXT,
+    status TEXT NOT NULL DEFAULT 'pending', -- 'pending', 'approved', 'contacted', 'rejected'
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );

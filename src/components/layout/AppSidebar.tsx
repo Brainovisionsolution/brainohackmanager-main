@@ -11,6 +11,7 @@ import {
   Zap,
   UserPlus,
   Upload,
+  Wand2,
 } from "lucide-react";
 import { NavLink } from "@/components/NavLink";
 import {
@@ -46,6 +47,7 @@ const juryLinks = [
 const adminLinks = [
   { title: "Dashboard", url: "/admin", icon: LayoutDashboard },
   { title: "Hackathons", url: "/admin/hackathons", icon: Zap },
+  { title: "Setup Wizard", url: "/admin/setup-wizard", icon: Wand2 },
   { title: "Domains", url: "/admin/domains", icon: FolderKanban },
   { title: "Phases", url: "/admin/phases", icon: Timer },
   { title: "Users", url: "/admin/users", icon: Users },
@@ -71,7 +73,9 @@ export function AppSidebar() {
           <img src={logo} alt="Brain O Vision logo" className="h-8 w-8 rounded-lg object-contain shrink-0" />
           {!collapsed && (
             <div className="flex flex-col">
-              <span className="text-sm font-bold gradient-text">Brain-O-HackManager</span>
+              <span className="text-sm font-bold gradient-text">
+                {role === "admin" ? "Brain-O-HackManager" : "BrainO HackVerse"}
+              </span>
               <span className="text-[10px] text-muted-foreground uppercase tracking-wider">
                 {role || "loading"}
               </span>

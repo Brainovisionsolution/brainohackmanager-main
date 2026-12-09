@@ -19,6 +19,7 @@ async function testBackend() {
     const logs = [];
     const createdUserIds = [];
     let createdHackathonId = null;
+    let createdInquiryId = null;
 
     function log(msg) {
         console.log(msg);
@@ -37,6 +38,11 @@ async function testBackend() {
         const timer = await api('/public/timer');
         assert.strictEqual(timer.status, 200);
         log(`2. Public Timer OK (Active hackathon: ${timer.data.hackathon?.name || 'none'})`);
+
+        const landing = await api('/public/landing');
+        assert.strictEqual(landing.status, 200);
+        assert.ok(Array.isArray(landing.data.hackathons));
+        log(`2b. Public Landing OK (${landing.data.hackathons.length} hackathons listed)`);
 
         // 2. Admin Login
         const adminLogin = await api('/auth/login', {
@@ -253,6 +259,150 @@ async function testBackend() {
         assert.strictEqual(pubLb.data[0].phase_scores.length, 1);
         log('9. Submission, Rejection/Resubmit, Evaluation, and Leaderboard Visibility OK');
 
+        // 10. Apply Edited Schedule & Single-Flow Hackathon Setup Wizard Sync
+        const applySched = await api(`/admin/hackathons/${createdHackathonId}/apply-schedule`, {
+            method: 'POST',
+            body: JSON.stringify({
+                replace_existing: true,
+                sync_hackathon_dates: true,
+                slots: [
+                    {
+                        id: phaseId,
+                        sort_order: 1,
+                        name: 'Round 1 Updated',
+                        slot_type: 'submission_phase',
+                        start_date: '2026-12-20T09:00',
+                        end_date: '2026-12-20T12:00',
+                        max_marks: 100,
+                        timer_enabled: true,
+                        is_active: true,
+                        description: 'Updated timing via schedule sheet',
+                    },
+                    {
+                        sort_order: 2,
+                        name: 'Valedictory',
+                        slot_type: 'ceremony',
+                        start_date: '2026-12-20T17:00',
+                        end_date: '2026-12-20T18:00',
+                        max_marks: 0,
+                        timer_enabled: true,
+                        is_active: false,
+                        description: 'Closing ceremony',
+                    },
+                ],
+            }),
+        }, adminToken);
+        assert.strictEqual(applySched.status, 200);
+        assert.strictEqual(applySched.data.phases.length, 2);
+        assert.strictEqual(applySched.data.phases[0].id, phaseId); // existing submission preserved
+        assert.strictEqual(applySched.data.phases[1].slot_type, 'ceremony');
+
+        const wizardRes = await api('/admin/hackathon-setup', {
+            method: 'POST',
+            body: JSON.stringify({
+                hackathon: {
+                    id: createdHackathonId,
+                    name: `Audit Hack ${suffix} Wizard`,
+                    winner_count: 5,
+                    max_team_size: 3,
+                    is_active: true,
+                    timer_enabled: true,
+                    leaderboard_published: true,
+                    marks_visible: true,
+                    communication_url: 'https://discord.gg/audit-test',
+                    communication_label: 'Join Audit Discord',
+                    resources_json: [{ title: 'Rulebook', url: 'https://example.com/rules.pdf' }],
+                },
+                domains: [{ id: dom.data.id, name: 'AI Track', description: 'Updated via wizard' }],
+                replace_domains: true,
+                slots: [
+                    ...applySched.data.phases,
+                    {
+                        sort_order: 3,
+                        name: 'Round 2 Direct Visit',
+                        slot_type: 'evaluation',
+                        start_date: '2026-12-20T14:00',
+                        end_date: '2026-12-20T16:00',
+                        max_marks: 50,
+                        timer_enabled: true,
+                        is_active: true,
+                        description: 'Jury table visit evaluation',
+                    },
+                ],
+                replace_slots: true,
+                sync_hackathon_dates: true,
+                team_jury_assignments: [{ jury_user_id: jury.data.user.id, team_id: teamId }],
+                replace_assignments: true,
+            }),
+        }, adminToken);
+        assert.strictEqual(wizardRes.status, 200);
+        assert.strictEqual(wizardRes.data.hackathon.name, `Audit Hack ${suffix} Wizard`);
+        assert.strictEqual(wizardRes.data.hackathon.communication_url, 'https://discord.gg/audit-test');
+        assert.strictEqual(wizardRes.data.assignments.length, 1);
+        log('10. Schedule Re-upload Sync & Single-Flow Setup Wizard OK');
+
+        // 11. Direct Jury Visit Evaluation (NO prior student submission) + Multi-Round Integrated Score + Manual Override + Master Export
+        const round2Phase = wizardRes.data.phases.find((p) => p.name === 'Round 2 Direct Visit');
+        assert.ok(round2Phase);
+        const directEval = await api('/evaluations', {
+            method: 'POST',
+            body: JSON.stringify({
+                team_id: teamId,
+                phase_id: round2Phase.id,
+                scores_json: { innovation: 20, technical: 25 },
+                total_score: 45,
+                feedback: 'Evaluated directly at table visit!',
+            }),
+        }, jury.data.token);
+        assert.strictEqual(directEval.status, 200);
+
+        const integratedLb = await api(`/leaderboard?hackathon_id=${createdHackathonId}`, {}, adminToken);
+        assert.strictEqual(integratedLb.data.length, 1);
+        // Round 1 (90) + Round 2 (45) = 135 integrated across rounds
+        assert.strictEqual(integratedLb.data[0].calculated_score, 135);
+        assert.strictEqual(integratedLb.data[0].avg_score, 135);
+
+        const overrideRes = await api(`/admin/leaderboard/${teamId}/override`, {
+            method: 'PUT',
+            body: JSON.stringify({ manual_score: 140, manual_rank: 1, admin_adjustment_note: 'Bonus +5' }),
+        }, adminToken);
+        assert.strictEqual(overrideRes.status, 200);
+
+        const overriddenLb = await api(`/leaderboard?hackathon_id=${createdHackathonId}`, {}, s1.data.token);
+        assert.strictEqual(overriddenLb.data[0].avg_score, 140);
+        assert.strictEqual(overriddenLb.data[0].rank, 1);
+        assert.strictEqual(overriddenLb.data[0].is_overridden, true);
+
+        const masterExport = await api(`/admin/master-export?hackathon_id=${createdHackathonId}`, {}, adminToken);
+        assert.strictEqual(masterExport.status, 200);
+        assert.strictEqual(masterExport.data.participants.length, 2);
+        assert.strictEqual(masterExport.data.teams.length, 1);
+        assert.strictEqual(masterExport.data.evaluations.length, 2);
+        log('11. Direct Jury Visit Eval, Multi-Round Integrated Score, Admin Override & Master Export OK');
+
+        // 12. Public College Hosting Inquiry & Admin Review
+        const inquiryRes = await api('/public/college-inquiry', {
+            method: 'POST',
+            body: JSON.stringify({
+                college_name: 'Audit Engineering College',
+                contact_name: 'Dr. Test',
+                email: `coord_${suffix}@college.edu`,
+                proposed_title: `College Hack ${suffix}`,
+                expected_participants: 200,
+            }),
+        });
+        assert.strictEqual(inquiryRes.status, 201);
+        createdInquiryId = inquiryRes.data.id;
+
+        const inquiriesList = await api('/admin/college-inquiries', {}, adminToken);
+        assert.ok(inquiriesList.data.some((c) => c.id === createdInquiryId));
+        const approveInq = await api(`/admin/college-inquiries/${createdInquiryId}`, {
+            method: 'PUT',
+            body: JSON.stringify({ status: 'approved' }),
+        }, adminToken);
+        assert.strictEqual(approveInq.status, 200);
+        log('12. Public College Hosting Inquiry & Admin Approval OK');
+
         log('SUCCESS: All end-to-end backend tests passed!');
     } finally {
         // Clean up temporary test records
@@ -263,6 +413,7 @@ async function testBackend() {
             });
             const adminToken = adminLogin.data?.token;
             if (adminToken) {
+                if (createdInquiryId) await api(`/admin/college-inquiries/${createdInquiryId}`, { method: 'DELETE' }, adminToken);
                 if (createdHackathonId) await api(`/hackathons/${createdHackathonId}`, { method: 'DELETE' }, adminToken);
                 for (const uid of createdUserIds) {
                     await api(`/admin/users/${uid}`, { method: 'DELETE' }, adminToken);

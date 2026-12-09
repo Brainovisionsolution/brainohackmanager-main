@@ -28,12 +28,110 @@ router.get('/public/timer', async (req, res) => {
         const hackathon = await db.getOne(
             'SELECT id, name, start_date, end_date, timer_enabled, is_active FROM hackathons WHERE is_active = 1 ORDER BY created_at DESC LIMIT 1'
         );
-        if (!hackathon) return res.json({ hackathon: null, phase: null });
-        const phase = await db.getOne(
-            'SELECT id, name, start_date, end_date, timer_enabled, is_active FROM phases WHERE hackathon_id = ? AND is_active = 1 ORDER BY sort_order LIMIT 1',
+        if (!hackathon) return res.json({ hackathon: null, phase: null, phases: [] });
+        const phases = await db.query(
+            'SELECT id, name, description, start_date, end_date, timer_enabled, is_active, sort_order, slot_type, max_marks FROM phases WHERE hackathon_id = ? ORDER BY sort_order, start_date',
             [hackathon.id]
         );
-        res.json({ hackathon, phase: phase || null });
+        const now = Date.now();
+        const activePhase =
+            phases.find((p) => p.is_active === 1) ||
+            phases.find((p) => p.start_date && p.end_date && new Date(p.start_date).getTime() <= now && new Date(p.end_date).getTime() >= now) ||
+            null;
+        res.json({ hackathon, phase: activePhase, phases });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+router.get('/public/landing', async (req, res) => {
+    try {
+        const hackathons = await db.query(
+            `SELECT h.id, h.name, h.description, h.instructions, h.start_date, h.end_date,
+                    h.registration_deadline, h.is_active, h.max_team_size, h.winner_count,
+                    h.timer_enabled, h.leaderboard_published,
+                    (SELECT COUNT(*) FROM teams t WHERE t.hackathon_id = h.id) as team_count,
+                    (SELECT COUNT(*) FROM phases p WHERE p.hackathon_id = h.id) as phase_count
+             FROM hackathons h
+             ORDER BY h.is_active DESC, h.created_at DESC`
+        );
+        const domains = await db.query('SELECT id, hackathon_id, name FROM domains ORDER BY name');
+        const stats = await db.getOne(
+            `SELECT
+                (SELECT COUNT(*) FROM hackathons) as total_hackathons,
+                (SELECT COUNT(*) FROM hackathons WHERE is_active = 1) as active_hackathons,
+                (SELECT COUNT(*) FROM teams) as total_teams,
+                (SELECT COUNT(*) FROM user_roles WHERE role = 'student') as total_students`
+        );
+
+        res.json({
+            hackathons: hackathons.map((h) => ({
+                ...h,
+                domains: domains.filter((d) => d.hackathon_id === h.id).map((d) => d.name),
+            })),
+            stats: stats || { total_hackathons: 0, active_hackathons: 0, total_teams: 0, total_students: 0 },
+        });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+router.post('/public/college-inquiry', async (req, res) => {
+    try {
+        const {
+            college_name,
+            contact_name,
+            email,
+            phone,
+            proposed_title,
+            preferred_date,
+            expected_participants,
+            domains_interest,
+            message,
+        } = req.body;
+
+        if (!college_name || !contact_name || !email || !proposed_title) {
+            return res.status(400).json({ error: 'College name, contact name, email, and hackathon title are required.' });
+        }
+
+        const id = crypto.randomUUID();
+        await db.execute(
+            `INSERT INTO college_hackathon_requests (
+                id, college_name, contact_name, email, phone, proposed_title,
+                preferred_date, expected_participants, domains_interest, message, status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')`,
+            [
+                id,
+                String(college_name).trim(),
+                String(contact_name).trim(),
+                String(email).trim().toLowerCase(),
+                phone ? String(phone).trim() : null,
+                String(proposed_title).trim(),
+                preferred_date || null,
+                Number(expected_participants) || 100,
+                domains_interest ? String(domains_interest).trim() : null,
+                message ? String(message).trim() : null,
+            ]
+        );
+
+        // Notify all admins
+        try {
+            const admins = await db.query("SELECT user_id FROM user_roles WHERE role = 'admin' AND approved = 1");
+            for (const adm of admins) {
+                await db.execute(
+                    'INSERT INTO notifications (id, user_id, title, message, type) VALUES (?, ?, ?, ?, ?)',
+                    [
+                        crypto.randomUUID(),
+                        adm.user_id,
+                        '🏫 New College Hackathon Request',
+                        `${college_name} wants to conduct "${proposed_title}" (${expected_participants || 100} participants).`,
+                        'info',
+                    ]
+                );
+            }
+        } catch (_) { /* non-fatal */ }
+
+        res.status(201).json({ id, success: true });
     } catch (e) {
         res.status(500).json({ error: e.message });
     }
@@ -80,11 +178,12 @@ router.get('/hackathons', getAll('hackathons'));
 router.post('/hackathons', requireRole('admin'), async (req, res) => {
     try {
         const id = crypto.randomUUID();
-        const { name, description, start_date, end_date, winner_count, max_team_size, instructions, registration_deadline, phases } = req.body;
+        const { name, description, start_date, end_date, winner_count, max_team_size, instructions, registration_deadline, communication_url, communication_label, resources_json, phases } = req.body;
         if (!name || !String(name).trim()) return res.status(400).json({ error: 'Hackathon name is required' });
+        const resourcesStr = resources_json ? (typeof resources_json === 'string' ? resources_json : JSON.stringify(resources_json)) : null;
         await db.execute(
-            'INSERT INTO hackathons (id, name, description, start_date, end_date, winner_count, max_team_size, instructions, registration_deadline, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-            [id, String(name).trim(), description || null, start_date || null, end_date || null, winner_count || 3, max_team_size || 4, instructions || null, registration_deadline || null, req.user.id]
+            'INSERT INTO hackathons (id, name, description, start_date, end_date, winner_count, max_team_size, instructions, registration_deadline, communication_url, communication_label, resources_json, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            [id, String(name).trim(), description || null, start_date || null, end_date || null, winner_count || 3, max_team_size || 4, instructions || null, registration_deadline || null, communication_url || null, communication_label || 'Join Hackathon Discord', resourcesStr, req.user.id]
         );
 
         if (Array.isArray(phases) && phases.length > 0) {
@@ -118,7 +217,8 @@ router.put('/hackathons/:id', requireRole('admin'), async (req, res) => {
             'name', 'description', 'start_date', 'end_date', 'is_active',
             'winner_count', 'leaderboard_published', 'results_locked', 'timer_enabled',
             'max_team_size', 'instructions', 'registration_deadline',
-            'marks_visible', 'feedback_visible', 'phase_scores_visible'
+            'marks_visible', 'feedback_visible', 'phase_scores_visible',
+            'communication_url', 'communication_label', 'resources_json'
         ];
         const parsed = buildSafeUpdate(req.body, allowed);
         if (!parsed) return res.status(400).json({ error: 'No valid fields to update' });
@@ -198,11 +298,13 @@ router.get('/phases', async (req, res) => {
 router.post('/phases', requireRole('admin'), async (req, res) => {
     try {
         const id = crypto.randomUUID();
-        const { name, description, hackathon_id, max_marks, start_date, end_date, timer_enabled, sort_order } = req.body;
+        const { name, description, hackathon_id, max_marks, start_date, end_date, timer_enabled, sort_order, slot_type, task_schema, assigned_jury_ids } = req.body;
         if (!name || !hackathon_id) return res.status(400).json({ error: 'name and hackathon_id are required' });
+        const taskSchemaStr = task_schema ? (typeof task_schema === 'string' ? task_schema : JSON.stringify(task_schema)) : null;
+        const juryIdsStr = assigned_jury_ids ? (typeof assigned_jury_ids === 'string' ? assigned_jury_ids : JSON.stringify(assigned_jury_ids)) : null;
         await db.execute(
-            'INSERT INTO phases (id, name, description, hackathon_id, max_marks, start_date, end_date, timer_enabled, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-            [id, name, description || null, hackathon_id, max_marks ?? 100, start_date || null, end_date || null, timer_enabled === false || timer_enabled === 0 ? 0 : 1, sort_order || 0]
+            'INSERT INTO phases (id, name, description, hackathon_id, max_marks, start_date, end_date, timer_enabled, sort_order, slot_type, task_schema, assigned_jury_ids) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            [id, name, description || null, hackathon_id, max_marks ?? 100, start_date || null, end_date || null, timer_enabled === false || timer_enabled === 0 ? 0 : 1, sort_order || 0, slot_type || 'submission_phase', taskSchemaStr, juryIdsStr]
         );
         res.json({ id, name, hackathon_id });
     } catch (e) {
@@ -211,7 +313,7 @@ router.post('/phases', requireRole('admin'), async (req, res) => {
 });
 router.put('/phases/:id', requireRole('admin'), async (req, res) => {
     try {
-        const allowed = ['name', 'description', 'max_marks', 'start_date', 'end_date', 'timer_enabled', 'is_active', 'sort_order', 'task_schema'];
+        const allowed = ['name', 'description', 'max_marks', 'start_date', 'end_date', 'timer_enabled', 'is_active', 'sort_order', 'task_schema', 'slot_type', 'assigned_jury_ids'];
         const parsed = buildSafeUpdate(req.body, allowed);
         if (!parsed) return res.status(400).json({ error: 'No valid fields to update' });
         await db.execute(`UPDATE phases SET ${parsed.setClause} WHERE id = ?`, [...parsed.values, req.params.id]);
@@ -887,23 +989,60 @@ router.get('/my-jury-assignments', requireRole('jury'), async (req, res) => {
     }
 });
 
-// Evaluations
+// Evaluations (supports both online submission_id AND direct visit team_id + phase_id)
 router.post('/evaluations', requireRole('jury'), async (req, res) => {
     try {
-        const { submission_id, phase_id, scores_json, total_score, feedback, submission_status } = req.body;
-        if (!submission_id || !phase_id) {
-            return res.status(400).json({ error: 'submission_id and phase_id are required' });
+        const { submission_id, team_id, phase_id, scores_json, total_score, feedback, submission_status } = req.body;
+        if (!phase_id || (!submission_id && !team_id)) {
+            return res.status(400).json({ error: 'phase_id and either submission_id or team_id are required' });
         }
 
-        const submission = await db.getOne(
-            `SELECT s.*, t.hackathon_id, h.results_locked 
-             FROM submissions s 
-             JOIN teams t ON s.team_id = t.id 
-             JOIN hackathons h ON t.hackathon_id = h.id 
-             WHERE s.id = ?`,
-            [submission_id]
-        );
-        if (!submission) return res.status(404).json({ error: 'Submission not found' });
+        let targetSubmissionId = submission_id;
+        let submission = null;
+
+        if (targetSubmissionId) {
+            submission = await db.getOne(
+                `SELECT s.*, t.hackathon_id, h.results_locked 
+                 FROM submissions s 
+                 JOIN teams t ON s.team_id = t.id 
+                 JOIN hackathons h ON t.hackathon_id = h.id 
+                 WHERE s.id = ?`,
+                [targetSubmissionId]
+            );
+            if (!submission) return res.status(404).json({ error: 'Submission not found' });
+        } else {
+            const teamRow = await db.getOne(
+                'SELECT t.id, t.hackathon_id, h.results_locked FROM teams t JOIN hackathons h ON t.hackathon_id = h.id WHERE t.id = ?',
+                [team_id]
+            );
+            if (!teamRow) return res.status(404).json({ error: 'Team not found' });
+
+            const existingSub = await db.getOne(
+                'SELECT * FROM submissions WHERE team_id = ? AND phase_id = ?',
+                [team_id, phase_id]
+            );
+            if (existingSub) {
+                targetSubmissionId = existingSub.id;
+                submission = { ...existingSub, hackathon_id: teamRow.hackathon_id, results_locked: teamRow.results_locked };
+            } else {
+                targetSubmissionId = crypto.randomUUID();
+                const onsitePayload = JSON.stringify({ _evaluation_mode: 'direct_visit', note: 'Evaluated directly by jury visit (no online submission uploaded).' });
+                const initialStatus = submission_status === 'rejected' ? 'rejected' : 'onsite';
+                await db.execute(
+                    'INSERT INTO submissions (id, team_id, phase_id, submission_data, status, submitted_at) VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)',
+                    [targetSubmissionId, team_id, phase_id, onsitePayload, initialStatus]
+                );
+                submission = {
+                    id: targetSubmissionId,
+                    team_id,
+                    phase_id,
+                    status: initialStatus,
+                    hackathon_id: teamRow.hackathon_id,
+                    results_locked: teamRow.results_locked,
+                };
+            }
+        }
+
         if (submission.results_locked) {
             return res.status(403).json({ error: 'Results are locked for this hackathon. Evaluations are disabled.' });
         }
@@ -921,25 +1060,25 @@ router.post('/evaluations', requireRole('jury'), async (req, res) => {
             : (feedback || null);
 
         if (submission_status === 'rejected') {
-            await db.execute('UPDATE submissions SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', ['rejected', submission_id]);
+            await db.execute('UPDATE submissions SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', ['rejected', targetSubmissionId]);
         } else if (submission.status === 'rejected' && submission_status === 'submitted') {
-            await db.execute('UPDATE submissions SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', ['submitted', submission_id]);
+            await db.execute('UPDATE submissions SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', ['submitted', targetSubmissionId]);
         }
 
-        const existing = await db.getOne('SELECT id FROM evaluations WHERE submission_id = ? AND jury_user_id = ?', [submission_id, req.user.id]);
+        const existing = await db.getOne('SELECT id FROM evaluations WHERE submission_id = ? AND jury_user_id = ?', [targetSubmissionId, req.user.id]);
         if (existing) {
             await db.execute(
                 'UPDATE evaluations SET phase_id = ?, scores_json = ?, total_score = ?, feedback = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
                 [phase_id, JSON.stringify(scores_json || {}), total_score || 0, finalFeedback, existing.id]
             );
-            return res.json({ id: existing.id, updated: true });
+            return res.json({ id: existing.id, submission_id: targetSubmissionId, updated: true });
         }
         const id = crypto.randomUUID();
         await db.execute(
             'INSERT INTO evaluations (id, submission_id, jury_user_id, phase_id, scores_json, total_score, feedback) VALUES (?, ?, ?, ?, ?, ?, ?)',
-            [id, submission_id, req.user.id, phase_id, JSON.stringify(scores_json || {}), total_score || 0, finalFeedback]
+            [id, targetSubmissionId, req.user.id, phase_id, JSON.stringify(scores_json || {}), total_score || 0, finalFeedback]
         );
-        res.json({ id });
+        res.json({ id, submission_id: targetSubmissionId });
     } catch (e) {
         res.status(500).json({ error: e.message });
     }
@@ -1023,7 +1162,97 @@ router.get('/evaluations', async (req, res) => {
     } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-// ====== LEADERBOARD ======
+// ====== LEADERBOARD (Multi-Round + Multi-Jury Integrated Marks + Admin Overrides) ======
+async function computeHackathonLeaderboard(hackathonId) {
+    const teams = await db.query(
+        `SELECT t.id, t.name, t.domain_id, d.name as domain_name,
+                t.manual_score, t.manual_rank, t.admin_adjustment_note
+         FROM teams t
+         LEFT JOIN domains d ON t.domain_id = d.id
+         WHERE t.hackathon_id = ?`,
+        [hackathonId]
+    );
+    if (teams.length === 0) return [];
+
+    const phaseRows = await db.query(
+        `SELECT s.team_id, p.id as phase_id, p.name as phase_name, p.sort_order,
+                ROUND(AVG(CAST(e.total_score AS FLOAT)), 2) as score,
+                COUNT(DISTINCT e.id) as eval_count
+         FROM submissions s
+         JOIN phases p ON s.phase_id = p.id
+         JOIN evaluations e ON e.submission_id = s.id
+         WHERE p.hackathon_id = ?
+         GROUP BY s.team_id, p.id, p.name, p.sort_order
+         ORDER BY p.sort_order`,
+        [hackathonId]
+    );
+
+    const enriched = teams.map((t) => {
+        const teamPhaseScores = phaseRows
+            .filter((ps) => ps.team_id === t.id)
+            .map((ps) => ({
+                phase_id: ps.phase_id,
+                phase_name: ps.phase_name,
+                score: Number(ps.score || 0),
+                eval_count: Number(ps.eval_count || 0),
+            }));
+        const calculatedScore = Number(
+            teamPhaseScores.reduce((sum, ps) => sum + Number(ps.score || 0), 0).toFixed(2)
+        );
+        const totalEvalCount = teamPhaseScores.reduce((sum, ps) => sum + ps.eval_count, 0);
+        const hasManualScore = t.manual_score !== null && t.manual_score !== undefined;
+        const effectiveScore = hasManualScore ? Number(t.manual_score) : calculatedScore;
+
+        return {
+            id: t.id,
+            name: t.name,
+            domain_id: t.domain_id,
+            domain_name: t.domain_name,
+            domains: { name: t.domain_name },
+            calculated_score: calculatedScore,
+            manual_score: hasManualScore ? Number(t.manual_score) : null,
+            manual_rank: t.manual_rank !== null && t.manual_rank !== undefined ? Number(t.manual_rank) : null,
+            admin_adjustment_note: t.admin_adjustment_note || null,
+            is_overridden: hasManualScore || (t.manual_rank !== null && t.manual_rank !== undefined),
+            avg_score: effectiveScore,
+            eval_count: totalEvalCount,
+            phase_scores: teamPhaseScores,
+        };
+    });
+
+    const slots = new Array(enriched.length).fill(null);
+    const pinned = enriched
+        .filter((t) => t.manual_rank !== null)
+        .sort((a, b) => a.manual_rank - b.manual_rank || b.avg_score - a.avg_score);
+    const unpinned = enriched
+        .filter((t) => t.manual_rank === null)
+        .sort((a, b) => {
+            if (b.avg_score !== a.avg_score) return b.avg_score - a.avg_score;
+            const aActive = a.eval_count > 0 || a.manual_score !== null ? 1 : 0;
+            const bActive = b.eval_count > 0 || b.manual_score !== null ? 1 : 0;
+            if (bActive !== aActive) return bActive - aActive;
+            return a.name.localeCompare(b.name);
+        });
+
+    for (const p of pinned) {
+        let targetIdx = Math.max(0, Math.min(enriched.length - 1, p.manual_rank - 1));
+        while (targetIdx < slots.length && slots[targetIdx] !== null) targetIdx++;
+        if (targetIdx >= slots.length) {
+            targetIdx = slots.findIndex((s) => s === null);
+        }
+        if (targetIdx !== -1) slots[targetIdx] = p;
+    }
+
+    let uIdx = 0;
+    for (let i = 0; i < slots.length; i++) {
+        if (slots[i] === null && uIdx < unpinned.length) {
+            slots[i] = unpinned[uIdx++];
+        }
+    }
+
+    return slots.map((t, idx) => ({ ...t, rank: idx + 1 }));
+}
+
 router.get('/leaderboard', async (req, res) => {
     try {
         const { hackathon_id } = req.query;
@@ -1037,42 +1266,229 @@ router.get('/leaderboard', async (req, res) => {
             return res.json([]);
         }
 
-        const sql = `
-            SELECT t.id, t.name, t.domain_id, d.name as domain_name,
-                   COALESCE(ROUND(AVG(CAST(e.total_score AS FLOAT)), 2), 0) as avg_score,
-                   COUNT(DISTINCT e.id) as eval_count
-            FROM teams t
-            LEFT JOIN domains d ON t.domain_id = d.id
-            LEFT JOIN submissions s ON s.team_id = t.id
-            LEFT JOIN evaluations e ON e.submission_id = s.id
-            WHERE t.hackathon_id = ?
-            GROUP BY t.id, t.name, t.domain_id, d.name
-            ORDER BY CASE WHEN AVG(e.total_score) IS NULL THEN 1 ELSE 0 END, avg_score DESC, t.name ASC`;
-        const teams = await db.query(sql, [hackathon_id]);
-
-        const phaseRows = await db.query(`
-            SELECT s.team_id, p.id as phase_id, p.name as phase_name, p.sort_order,
-                   COALESCE(ROUND(AVG(CAST(e.total_score AS FLOAT)), 2), 0) as score
-            FROM submissions s
-            JOIN phases p ON s.phase_id = p.id
-            JOIN evaluations e ON e.submission_id = s.id
-            WHERE p.hackathon_id = ?
-            GROUP BY s.team_id, p.id, p.name, p.sort_order
-            ORDER BY p.sort_order
-        `, [hackathon_id]);
-
+        const ranked = await computeHackathonLeaderboard(hackathon_id);
         const hideScores = isStudent && !hackathon.marks_visible;
         const showPhaseScores = !hideScores && (!isStudent || !!hackathon.phase_scores_visible);
 
-        res.json(teams.map(t => ({
+        res.json(ranked.map(t => ({
             ...t,
             avg_score: hideScores ? null : t.avg_score,
-            domains: { name: t.domain_name },
-            phase_scores: showPhaseScores
-                ? phaseRows.filter(ps => ps.team_id === t.id).map(ps => ({ phase_id: ps.phase_id, phase_name: ps.phase_name, score: ps.score }))
-                : []
+            calculated_score: hideScores ? null : t.calculated_score,
+            manual_score: hideScores ? null : t.manual_score,
+            phase_scores: showPhaseScores ? t.phase_scores : []
         })));
     } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+router.put('/admin/leaderboard/:teamId/override', requireRole('admin'), async (req, res) => {
+    try {
+        const { manual_score, manual_rank, admin_adjustment_note, reset } = req.body;
+        const team = await db.getOne('SELECT id FROM teams WHERE id = ?', [req.params.teamId]);
+        if (!team) return res.status(404).json({ error: 'Team not found' });
+
+        if (reset) {
+            await db.execute(
+                'UPDATE teams SET manual_score = NULL, manual_rank = NULL, admin_adjustment_note = NULL WHERE id = ?',
+                [req.params.teamId]
+            );
+            return res.json({ success: true, reset: true });
+        }
+
+        const scoreVal = manual_score === '' || manual_score === null || manual_score === undefined ? null : Number(manual_score);
+        const rankVal = manual_rank === '' || manual_rank === null || manual_rank === undefined ? null : parseInt(manual_rank, 10);
+        if (scoreVal !== null && isNaN(scoreVal)) return res.status(400).json({ error: 'Invalid manual_score' });
+        if (rankVal !== null && (isNaN(rankVal) || rankVal < 1)) return res.status(400).json({ error: 'manual_rank must be >= 1' });
+
+        await db.execute(
+            'UPDATE teams SET manual_score = ?, manual_rank = ?, admin_adjustment_note = ? WHERE id = ?',
+            [scoreVal, rankVal, admin_adjustment_note || null, req.params.teamId]
+        );
+        res.json({ success: true });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ====== ADMIN MASTER DATA EXPORT ======
+router.get('/admin/master-export', requireRole('admin'), async (req, res) => {
+    try {
+        const { hackathon_id } = req.query;
+        const hackFilter = hackathon_id ? 'WHERE h.id = ?' : '';
+        const params = hackathon_id ? [hackathon_id] : [];
+
+        const hackathons = await db.query(`SELECT * FROM hackathons h ${hackFilter} ORDER BY h.created_at DESC`, params);
+        const rankMap = new Map();
+        const teamScoreMap = new Map();
+        for (const h of hackathons) {
+            const lb = await computeHackathonLeaderboard(h.id);
+            lb.forEach((entry) => {
+                rankMap.set(entry.id, entry);
+                teamScoreMap.set(entry.id, entry);
+            });
+        }
+
+        const teamWhere = hackathon_id ? 'WHERE t.hackathon_id = ?' : '';
+        const teams = await db.query(
+            `SELECT t.*, h.name as hackathon_name, h.is_active as hackathon_active,
+                    d.name as domain_name, p.full_name as leader_name, u.email as leader_email
+             FROM teams t
+             LEFT JOIN hackathons h ON t.hackathon_id = h.id
+             LEFT JOIN domains d ON t.domain_id = d.id
+             LEFT JOIN profiles p ON t.created_by = p.user_id
+             LEFT JOIN users u ON t.created_by = u.id
+             ${teamWhere}
+             ORDER BY h.name, t.name`,
+            params
+        );
+
+        const members = await db.query(
+            `SELECT tm.*, p.full_name, u.email as account_email,
+                    t.name as team_name, t.hackathon_id, h.name as hackathon_name, h.is_active as hackathon_active,
+                    d.name as domain_name,
+                    jr.status as join_request_status
+             FROM team_members tm
+             JOIN teams t ON tm.team_id = t.id
+             LEFT JOIN hackathons h ON t.hackathon_id = h.id
+             LEFT JOIN domains d ON t.domain_id = d.id
+             LEFT JOIN profiles p ON tm.user_id = p.user_id
+             LEFT JOIN users u ON tm.user_id = u.id
+             LEFT JOIN hackathon_join_requests jr ON jr.hackathon_id = t.hackathon_id AND jr.user_id = tm.user_id
+             ${hackathon_id ? 'WHERE t.hackathon_id = ?' : ''}
+             ORDER BY h.name, t.name, tm.is_leader DESC, p.full_name`,
+            params
+        );
+
+        const submissions = await db.query(
+            `SELECT s.*, ph.name as phase_name
+             FROM submissions s
+             JOIN teams t ON s.team_id = t.id
+             LEFT JOIN phases ph ON s.phase_id = ph.id
+             ${hackathon_id ? 'WHERE t.hackathon_id = ?' : ''}`,
+            params
+        );
+
+        const evaluations = await db.query(
+            `SELECT e.*, s.team_id, s.status as submission_status,
+                    t.name as team_name, h.name as hackathon_name, d.name as domain_name,
+                    ph.name as phase_name, pj.full_name as jury_name, uj.email as jury_email
+             FROM evaluations e
+             JOIN submissions s ON e.submission_id = s.id
+             JOIN teams t ON s.team_id = t.id
+             LEFT JOIN hackathons h ON t.hackathon_id = h.id
+             LEFT JOIN domains d ON t.domain_id = d.id
+             LEFT JOIN phases ph ON e.phase_id = ph.id
+             LEFT JOIN profiles pj ON e.jury_user_id = pj.user_id
+             LEFT JOIN users uj ON e.jury_user_id = uj.id
+             ${hackathon_id ? 'WHERE t.hackathon_id = ?' : ''}
+             ORDER BY h.name, t.name, ph.sort_order`,
+            params
+        );
+
+        const formattedParticipants = members.map((m) => {
+            const teamSubs = submissions.filter((s) => s.team_id === m.team_id);
+            const lbEntry = teamScoreMap.get(m.team_id);
+            return {
+                hackathon_name: m.hackathon_name || 'Unknown',
+                hackathon_status: m.hackathon_active ? 'Active' : 'Inactive',
+                team_id: m.team_id,
+                team_name: m.team_name,
+                domain_name: m.domain_name || 'Unassigned',
+                participant_name: m.full_name || 'Unknown',
+                team_role: m.is_leader ? 'Leader' : 'Member',
+                account_email: m.account_email || '',
+                contact_email: m.email || m.account_email || '',
+                country_code: m.country_code || '',
+                phone: m.phone || '',
+                college_name: m.college_name || '',
+                department: m.department || '',
+                join_request_status: m.join_request_status || 'approved',
+                joined_at: m.joined_at || '',
+                submissions_count: teamSubs.length,
+                phases_submitted: teamSubs.map((s) => `${s.phase_name || 'Phase'} (${s.status})`).join(', '),
+                phase_scores_summary: (lbEntry?.phase_scores || []).map((ps) => `${ps.phase_name}: ${ps.score}`).join(' | '),
+                integrated_score: lbEntry?.calculated_score ?? 0,
+                final_score: lbEntry?.avg_score ?? 0,
+                final_rank: lbEntry?.rank ?? '',
+            };
+        });
+
+        const formattedTeams = teams.map((t) => {
+            const teamMembers = members.filter((m) => m.team_id === t.id);
+            const teamSubs = submissions.filter((s) => s.team_id === t.id);
+            const lbEntry = teamScoreMap.get(t.id);
+            return {
+                hackathon_name: t.hackathon_name || 'Unknown',
+                team_id: t.id,
+                team_name: t.name,
+                domain_name: t.domain_name || 'Unassigned',
+                member_count: teamMembers.length,
+                leader_name: t.leader_name || '',
+                leader_email: t.leader_email || '',
+                members_list: teamMembers.map((m) => `${m.full_name || m.account_email}${m.is_leader ? ' (Leader)' : ''}`).join(', '),
+                submissions_summary: teamSubs.map((s) => `${s.phase_name || 'Phase'}: ${s.status}`).join(' | '),
+                phase_scores_summary: (lbEntry?.phase_scores || []).map((ps) => `${ps.phase_name}: ${ps.score}`).join(' | '),
+                calculated_score: lbEntry?.calculated_score ?? 0,
+                manual_score: lbEntry?.manual_score ?? '',
+                manual_rank: lbEntry?.manual_rank ?? '',
+                final_score: lbEntry?.avg_score ?? 0,
+                final_rank: lbEntry?.rank ?? '',
+                eval_count: lbEntry?.eval_count ?? 0,
+                admin_adjustment_note: t.admin_adjustment_note || '',
+            };
+        });
+
+        const formattedEvaluations = evaluations.map((e) => ({
+            hackathon_name: e.hackathon_name || 'Unknown',
+            team_name: e.team_name,
+            domain_name: e.domain_name || 'Unassigned',
+            phase_name: e.phase_name || 'Phase',
+            jury_name: e.jury_name || e.jury_email || e.jury_user_id,
+            jury_email: e.jury_email || '',
+            submission_status: e.submission_status,
+            total_score: e.total_score,
+            scores_json: e.scores_json || '',
+            feedback: e.feedback || '',
+            evaluated_at: e.updated_at || e.created_at,
+        }));
+
+        res.json({
+            participants: formattedParticipants,
+            teams: formattedTeams,
+            evaluations: formattedEvaluations,
+        });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// ====== COLLEGE HACKATHON INQUIRIES (Admin) ======
+router.get('/admin/college-inquiries', requireRole('admin'), async (req, res) => {
+    try {
+        const rows = await db.query('SELECT * FROM college_hackathon_requests ORDER BY created_at DESC');
+        res.json(rows);
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+router.put('/admin/college-inquiries/:id', requireRole('admin'), async (req, res) => {
+    try {
+        const { status } = req.body;
+        if (!['pending', 'approved', 'contacted', 'rejected'].includes(status)) {
+            return res.status(400).json({ error: 'Invalid status' });
+        }
+        await db.execute('UPDATE college_hackathon_requests SET status = ? WHERE id = ?', [status, req.params.id]);
+        res.json({ success: true });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+router.delete('/admin/college-inquiries/:id', requireRole('admin'), async (req, res) => {
+    try {
+        await db.execute('DELETE FROM college_hackathon_requests WHERE id = ?', [req.params.id]);
+        res.json({ success: true });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
 });
 
 // ====== NOTIFICATIONS ======
@@ -1241,7 +1657,7 @@ router.get('/my-assigned-teams', requireRole('jury'), async (req, res) => {
         const teams = await db.query(`
             SELECT t.id as team_id, t.name as team_name, t.hackathon_id,
                    d.name as domain_name, d.evaluation_schema, h.name as hackathon_name,
-                   h.results_locked
+                   h.results_locked, h.communication_url, h.communication_label, h.resources_json
             FROM team_jury_assignments tja
             JOIN teams t ON tja.team_id = t.id
             LEFT JOIN domains d ON t.domain_id = d.id
@@ -1275,6 +1691,9 @@ router.get('/my-assigned-teams', requireRole('jury'), async (req, res) => {
                 team_id: team.team_id, team_name: team.team_name,
                 hackathon_id: team.hackathon_id, hackathon_name: team.hackathon_name,
                 results_locked: team.results_locked === 1,
+                communication_url: team.communication_url || null,
+                communication_label: team.communication_label || 'Join Hackathon Discord',
+                resources_json: team.resources_json || null,
                 domain_name: team.domain_name, evaluation_schema: team.evaluation_schema,
                 members: members.map(m => ({ ...m, is_leader: m.is_leader === 1 })),
                 phases: phaseData
@@ -1357,6 +1776,307 @@ router.post('/task-submissions', requireRole('student', 'admin'), async (req, re
             res.json({ id, created: true });
         }
     } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ====== SCHEDULE SYNC & FULL WIZARD SETUP ======
+const VALID_SLOT_TYPES = new Set(['ceremony', 'submission_phase', 'mentoring', 'evaluation', 'break']);
+
+async function syncHackathonSchedule(hackathonId, slots, { replaceExisting = true, syncHackathonDates = true } = {}) {
+    const existingPhases = await db.query('SELECT * FROM phases WHERE hackathon_id = ? ORDER BY sort_order', [hackathonId]);
+    const matchedPhaseIds = new Set();
+
+    for (let i = 0; i < slots.length; i++) {
+        const slot = slots[i];
+        const slotName = String(slot.name || '').trim();
+        if (!slotName) continue;
+
+        const slotType = VALID_SLOT_TYPES.has(slot.slot_type) ? slot.slot_type : 'submission_phase';
+        const maxMarks = slot.max_marks !== undefined && slot.max_marks !== null && slot.max_marks !== '' ? Number(slot.max_marks) : (slotType === 'submission_phase' || slotType === 'evaluation' ? 100 : 0);
+        const timerEnabled = slot.timer_enabled === false || slot.timer_enabled === 0 ? 0 : 1;
+        const isActive = slot.is_active === true || slot.is_active === 1 ? 1 : 0;
+        const sortOrder = slot.sort_order !== undefined && slot.sort_order !== null ? Number(slot.sort_order) : i + 1;
+        const taskSchemaStr = slot.task_schema
+            ? (typeof slot.task_schema === 'string' ? slot.task_schema : JSON.stringify(slot.task_schema))
+            : null;
+        const juryIdsStr = slot.assigned_jury_ids
+            ? (typeof slot.assigned_jury_ids === 'string' ? slot.assigned_jury_ids : JSON.stringify(slot.assigned_jury_ids))
+            : null;
+
+        let match = slot.id ? existingPhases.find((p) => p.id === slot.id && !matchedPhaseIds.has(p.id)) : null;
+        if (!match) {
+            match = existingPhases.find((p) => p.name.trim().toLowerCase() === slotName.toLowerCase() && !matchedPhaseIds.has(p.id));
+        }
+
+        if (match) {
+            matchedPhaseIds.add(match.id);
+            await db.execute(
+                `UPDATE phases
+                 SET name = ?, description = ?, max_marks = ?, start_date = ?, end_date = ?,
+                     timer_enabled = ?, is_active = ?, sort_order = ?, slot_type = ?,
+                     task_schema = COALESCE(?, task_schema), assigned_jury_ids = ?
+                 WHERE id = ?`,
+                [
+                    slotName,
+                    slot.description ?? match.description ?? '',
+                    maxMarks,
+                    slot.start_date || null,
+                    slot.end_date || null,
+                    timerEnabled,
+                    isActive,
+                    sortOrder,
+                    slotType,
+                    taskSchemaStr,
+                    juryIdsStr,
+                    match.id
+                ]
+            );
+        } else {
+            const newId = crypto.randomUUID();
+            matchedPhaseIds.add(newId);
+            await db.execute(
+                `INSERT INTO phases (id, hackathon_id, name, description, max_marks, start_date, end_date, timer_enabled, is_active, sort_order, slot_type, task_schema, assigned_jury_ids)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                [
+                    newId,
+                    hackathonId,
+                    slotName,
+                    slot.description || '',
+                    maxMarks,
+                    slot.start_date || null,
+                    slot.end_date || null,
+                    timerEnabled,
+                    isActive,
+                    sortOrder,
+                    slotType,
+                    taskSchemaStr,
+                    juryIdsStr
+                ]
+            );
+        }
+    }
+
+    if (replaceExisting) {
+        for (const existing of existingPhases) {
+            if (!matchedPhaseIds.has(existing.id)) {
+                await db.execute('DELETE FROM phases WHERE id = ?', [existing.id]);
+            }
+        }
+    }
+
+    if (syncHackathonDates && slots.length > 0) {
+        const startTimes = slots.map((s) => s.start_date ? new Date(s.start_date).getTime() : NaN).filter((t) => !isNaN(t));
+        const endTimes = slots.map((s) => s.end_date ? new Date(s.end_date).getTime() : NaN).filter((t) => !isNaN(t));
+        if (startTimes.length > 0 || endTimes.length > 0) {
+            const minStart = startTimes.length > 0 ? new Date(Math.min(...startTimes)).toISOString() : null;
+            const maxEnd = endTimes.length > 0 ? new Date(Math.max(...endTimes)).toISOString() : null;
+            if (minStart && maxEnd) {
+                await db.execute(
+                    'UPDATE hackathons SET start_date = ?, end_date = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+                    [minStart, maxEnd, hackathonId]
+                );
+            } else if (minStart) {
+                await db.execute('UPDATE hackathons SET start_date = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', [minStart, hackathonId]);
+            } else if (maxEnd) {
+                await db.execute('UPDATE hackathons SET end_date = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', [maxEnd, hackathonId]);
+            }
+        }
+    }
+
+    return db.query('SELECT * FROM phases WHERE hackathon_id = ? ORDER BY sort_order, start_date', [hackathonId]);
+}
+
+router.post('/admin/hackathons/:id/apply-schedule', requireRole('admin'), async (req, res) => {
+    try {
+        const hackathon = await db.getOne('SELECT * FROM hackathons WHERE id = ?', [req.params.id]);
+        if (!hackathon) return res.status(404).json({ error: 'Hackathon not found' });
+
+        const { slots, replace_existing = true, sync_hackathon_dates = true } = req.body;
+        if (!Array.isArray(slots) || slots.length === 0) {
+            return res.status(400).json({ error: 'At least one schedule slot is required.' });
+        }
+
+        const phases = await syncHackathonSchedule(req.params.id, slots, {
+            replaceExisting: !!replace_existing,
+            syncHackathonDates: !!sync_hackathon_dates,
+        });
+        const updatedHackathon = await db.getOne('SELECT * FROM hackathons WHERE id = ?', [req.params.id]);
+        res.json({ success: true, hackathon: updatedHackathon, phases });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+router.post('/admin/hackathon-setup', requireRole('admin'), async (req, res) => {
+    try {
+        const {
+            hackathon: hackInput,
+            domains: domainInputs = [],
+            replace_domains = false,
+            slots = [],
+            replace_slots = true,
+            sync_hackathon_dates = false,
+            team_jury_assignments = [],
+            replace_assignments = false,
+        } = req.body;
+
+        if (!hackInput || !String(hackInput.name || '').trim()) {
+            return res.status(400).json({ error: 'Hackathon name is required' });
+        }
+
+        let hackathonId = hackInput.id || null;
+        const resourcesStr = hackInput.resources_json
+            ? (typeof hackInput.resources_json === 'string' ? hackInput.resources_json : JSON.stringify(hackInput.resources_json))
+            : null;
+        if (hackathonId) {
+            const existing = await db.getOne('SELECT id FROM hackathons WHERE id = ?', [hackathonId]);
+            if (!existing) return res.status(404).json({ error: 'Selected hackathon not found' });
+            await db.execute(
+                `UPDATE hackathons
+                 SET name = ?, description = ?, instructions = ?, start_date = ?, end_date = ?,
+                     registration_deadline = ?, winner_count = ?, max_team_size = ?,
+                     is_active = ?, timer_enabled = ?, leaderboard_published = ?,
+                     marks_visible = ?, feedback_visible = ?, phase_scores_visible = ?,
+                     results_locked = ?, communication_url = COALESCE(?, communication_url),
+                     communication_label = COALESCE(?, communication_label),
+                     resources_json = COALESCE(?, resources_json),
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE id = ?`,
+                [
+                    String(hackInput.name).trim(),
+                    hackInput.description || null,
+                    hackInput.instructions || null,
+                    hackInput.start_date || null,
+                    hackInput.end_date || null,
+                    hackInput.registration_deadline || null,
+                    Number(hackInput.winner_count) || 3,
+                    Number(hackInput.max_team_size) || 4,
+                    hackInput.is_active === false || hackInput.is_active === 0 ? 0 : 1,
+                    hackInput.timer_enabled === false || hackInput.timer_enabled === 0 ? 0 : 1,
+                    hackInput.leaderboard_published ? 1 : 0,
+                    hackInput.marks_visible ? 1 : 0,
+                    hackInput.feedback_visible === false || hackInput.feedback_visible === 0 ? 0 : 1,
+                    hackInput.phase_scores_visible ? 1 : 0,
+                    hackInput.results_locked ? 1 : 0,
+                    hackInput.communication_url ?? null,
+                    hackInput.communication_label ?? null,
+                    resourcesStr,
+                    hackathonId,
+                ]
+            );
+        } else {
+            hackathonId = crypto.randomUUID();
+            await db.execute(
+                `INSERT INTO hackathons (
+                    id, name, description, instructions, start_date, end_date,
+                    registration_deadline, winner_count, max_team_size, is_active,
+                    timer_enabled, leaderboard_published, marks_visible, feedback_visible,
+                    phase_scores_visible, results_locked, communication_url, communication_label,
+                    resources_json, created_by
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                [
+                    hackathonId,
+                    String(hackInput.name).trim(),
+                    hackInput.description || null,
+                    hackInput.instructions || null,
+                    hackInput.start_date || null,
+                    hackInput.end_date || null,
+                    hackInput.registration_deadline || null,
+                    Number(hackInput.winner_count) || 3,
+                    Number(hackInput.max_team_size) || 4,
+                    hackInput.is_active === false || hackInput.is_active === 0 ? 0 : 1,
+                    hackInput.timer_enabled === false || hackInput.timer_enabled === 0 ? 0 : 1,
+                    hackInput.leaderboard_published ? 1 : 0,
+                    hackInput.marks_visible ? 1 : 0,
+                    hackInput.feedback_visible === false || hackInput.feedback_visible === 0 ? 0 : 1,
+                    hackInput.phase_scores_visible ? 1 : 0,
+                    hackInput.results_locked ? 1 : 0,
+                    hackInput.communication_url || null,
+                    hackInput.communication_label || 'Join Hackathon Discord',
+                    resourcesStr,
+                    req.user.id,
+                ]
+            );
+        }
+
+        // Sync Domains
+        const existingDomains = await db.query('SELECT * FROM domains WHERE hackathon_id = ?', [hackathonId]);
+        const matchedDomainIds = new Set();
+        for (const d of (Array.isArray(domainInputs) ? domainInputs : [])) {
+            const dName = String(d.name || '').trim();
+            if (!dName) continue;
+            const evalSchemaStr = d.evaluation_schema
+                ? (typeof d.evaluation_schema === 'string' ? d.evaluation_schema : JSON.stringify(d.evaluation_schema))
+                : null;
+            let match = d.id ? existingDomains.find((ed) => ed.id === d.id && !matchedDomainIds.has(ed.id)) : null;
+            if (!match) {
+                match = existingDomains.find((ed) => ed.name.trim().toLowerCase() === dName.toLowerCase() && !matchedDomainIds.has(ed.id));
+            }
+            if (match) {
+                matchedDomainIds.add(match.id);
+                await db.execute(
+                    'UPDATE domains SET name = ?, description = ?, evaluation_schema = COALESCE(?, evaluation_schema) WHERE id = ?',
+                    [dName, d.description || null, evalSchemaStr, match.id]
+                );
+            } else {
+                const did = crypto.randomUUID();
+                matchedDomainIds.add(did);
+                await db.execute(
+                    'INSERT INTO domains (id, hackathon_id, name, description, evaluation_schema) VALUES (?, ?, ?, ?, ?)',
+                    [did, hackathonId, dName, d.description || null, evalSchemaStr]
+                );
+            }
+        }
+        if (replace_domains) {
+            for (const ed of existingDomains) {
+                if (!matchedDomainIds.has(ed.id)) {
+                    await db.execute('DELETE FROM domains WHERE id = ?', [ed.id]);
+                }
+            }
+        }
+
+        // Sync Schedule Slots / Phases
+        const phases = Array.isArray(slots) && slots.length > 0
+            ? await syncHackathonSchedule(hackathonId, slots, {
+                replaceExisting: !!replace_slots,
+                syncHackathonDates: !!sync_hackathon_dates,
+            })
+            : await db.query('SELECT * FROM phases WHERE hackathon_id = ? ORDER BY sort_order', [hackathonId]);
+
+        // Sync Team-Jury Assignments
+        if (replace_assignments) {
+            await db.execute('DELETE FROM team_jury_assignments WHERE hackathon_id = ?', [hackathonId]);
+        }
+        if (Array.isArray(team_jury_assignments)) {
+            for (const a of team_jury_assignments) {
+                if (!a.jury_user_id || !a.team_id) continue;
+                const exists = await db.getOne(
+                    'SELECT id FROM team_jury_assignments WHERE jury_user_id = ? AND team_id = ?',
+                    [a.jury_user_id, a.team_id]
+                );
+                if (!exists) {
+                    await db.execute(
+                        'INSERT INTO team_jury_assignments (id, hackathon_id, jury_user_id, team_id) VALUES (?, ?, ?, ?)',
+                        [crypto.randomUUID(), hackathonId, a.jury_user_id, a.team_id]
+                    );
+                }
+            }
+        }
+
+        const updatedHackathon = await db.getOne('SELECT * FROM hackathons WHERE id = ?', [hackathonId]);
+        const updatedDomains = await db.query('SELECT * FROM domains WHERE hackathon_id = ? ORDER BY name', [hackathonId]);
+        const updatedAssignments = await db.query('SELECT * FROM team_jury_assignments WHERE hackathon_id = ?', [hackathonId]);
+
+        res.json({
+            success: true,
+            hackathon_id: hackathonId,
+            hackathon: updatedHackathon,
+            domains: updatedDomains,
+            phases,
+            assignments: updatedAssignments,
+        });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
 });
 
 module.exports = router;

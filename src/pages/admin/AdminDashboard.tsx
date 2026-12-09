@@ -1,10 +1,11 @@
 import { DashboardLayout } from "@/components/layout/DashboardLayout";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { Users, Zap, FolderKanban, Trophy, CheckCircle2 } from "lucide-react";
+import { Users, Zap, FolderKanban, Trophy, CheckCircle2, FileSpreadsheet } from "lucide-react";
 import { motion } from "framer-motion";
 import { useHackathons, useDomains, useTeams, useAllUsersWithRoles, useApproveRole } from "@/hooks/useData";
 import { CountdownTimer } from "@/components/CountdownTimer";
+import { downloadMasterExcel } from "@/lib/exportMasterExcel";
 import { toast } from "sonner";
 import { Link } from "react-router-dom";
 
@@ -35,9 +36,25 @@ export default function AdminDashboard() {
   return (
     <DashboardLayout>
       <div className="space-y-6">
-        <motion.div {...fadeIn}>
-          <h1 className="text-2xl font-bold">Admin Dashboard</h1>
-          <p className="text-muted-foreground text-sm">Manage your hackathon platform.</p>
+        <motion.div {...fadeIn} className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h1 className="text-2xl font-bold">Admin Dashboard</h1>
+            <p className="text-muted-foreground text-sm">Manage your hackathon platform.</p>
+          </div>
+          <Button
+            variant="outline"
+            onClick={async () => {
+              try {
+                const res = await downloadMasterExcel();
+                toast.success(`Master Data exported (${res.participantsCount} participants, ${res.teamsCount} teams)!`);
+              } catch (err: any) {
+                toast.error(err.message || "Export failed");
+              }
+            }}
+            className="rounded-xl gap-2"
+          >
+            <FileSpreadsheet className="h-4 w-4 text-emerald-400" /> Download Master Data (.xlsx)
+          </Button>
         </motion.div>
 
         {/* Active hackathon timer */}

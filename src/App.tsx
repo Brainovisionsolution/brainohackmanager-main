@@ -35,11 +35,13 @@ import AdminJoinRequests from "./pages/admin/AdminJoinRequests";
 import AdminBulkUpload from "./pages/admin/AdminBulkUpload";
 import AdminJuryAssignments from "./pages/admin/AdminJuryAssignments";
 import AdminTeams from "./pages/admin/AdminTeams";
+import AdminSetupWizard from "./pages/admin/AdminSetupWizard";
 import StudentHackathons from "./pages/student/StudentHackathons";
 
 // Shared pages
 import Leaderboard from "./pages/Leaderboard";
 import TimerPage from "./pages/TimerPage";
+import LandingPage from "./pages/LandingPage";
 import NotFound from "./pages/NotFound";
 
 const queryClient = new QueryClient();
@@ -59,8 +61,9 @@ const App = () => (
             <Route path="/reset-password" element={<ResetPassword />} />
             <Route path="/join/:token" element={<JoinTeam />} />
             <Route path="/timer" element={<TimerPage />} />
+            <Route path="/explore" element={<LandingPage />} />
 
-            {/* Role-based redirect */}
+            {/* Role-based redirect / Public landing */}
             <Route path="/" element={<RoleRedirect />} />
 
             {/* Student */}
@@ -76,6 +79,7 @@ const App = () => (
             {/* Admin */}
             <Route path="/admin" element={<ProtectedRoute allowedRoles={["admin"]}><AdminDashboard /></ProtectedRoute>} />
             <Route path="/admin/hackathons" element={<ProtectedRoute allowedRoles={["admin"]}><AdminHackathons /></ProtectedRoute>} />
+            <Route path="/admin/setup-wizard" element={<ProtectedRoute allowedRoles={["admin"]}><AdminSetupWizard /></ProtectedRoute>} />
             <Route path="/admin/domains" element={<ProtectedRoute allowedRoles={["admin"]}><AdminDomains /></ProtectedRoute>} />
             <Route path="/admin/phases" element={<ProtectedRoute allowedRoles={["admin"]}><AdminPhases /></ProtectedRoute>} />
             <Route path="/admin/users" element={<ProtectedRoute allowedRoles={["admin"]}><AdminUsers /></ProtectedRoute>} />

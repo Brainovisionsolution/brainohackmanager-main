@@ -1,5 +1,6 @@
 import { Navigate } from "react-router-dom";
 import { useAuth } from "@/contexts/AuthContext";
+import LandingPage from "./LandingPage";
 
 export default function RoleRedirect() {
   const { user, role, loading } = useAuth();
@@ -12,7 +13,7 @@ export default function RoleRedirect() {
     );
   }
 
-  if (!user) return <Navigate to="/login" replace />;
+  if (!user) return <LandingPage />;
 
   switch (role) {
     case "admin":
@@ -22,6 +23,6 @@ export default function RoleRedirect() {
     case "student":
       return <Navigate to="/student" replace />;
     default:
-      return <Navigate to="/login" replace />;
+      return <LandingPage />;
   }
 }

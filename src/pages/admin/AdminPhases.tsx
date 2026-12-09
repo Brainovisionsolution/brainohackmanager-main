@@ -5,14 +5,24 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import { Switch } from "@/components/ui/switch";
-import { Plus, Timer, Trash2, ListChecks } from "lucide-react";
+import { Plus, Timer, Trash2, ListChecks, Download, Upload, Wand2 } from "lucide-react";
 import { motion } from "framer-motion";
-import { useState } from "react";
+import { useState, useRef } from "react";
+import { useNavigate } from "react-router-dom";
+import { useQueryClient } from "@tanstack/react-query";
 import { usePhases, useCreatePhase, useUpdatePhase, useDeletePhase, useHackathons } from "@/hooks/useData";
+import { fetchApi } from "@/integrations/api";
 import { toast } from "sonner";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Checkbox } from "@/components/ui/checkbox";
+import {
+  SLOT_TYPE_OPTIONS,
+  downloadSampleScheduleXlsx,
+  parseScheduleFile,
+  normalizeDbPhaseToSlot,
+} from "@/lib/scheduleUtils";
+import { HackathonScheduleTimeline } from "@/components/HackathonScheduleTimeline";
 
 function PhaseSchemaDialog({ phase, onClose }: { phase: any; onClose: () => void }) {
   const updatePhase = useUpdatePhase();
@@ -102,6 +112,9 @@ function PhaseSchemaDialog({ phase, onClose }: { phase: any; onClose: () => void
 }
 
 export default function AdminPhases() {
+  const navigate = useNavigate();
+  const qc = useQueryClient();
+  const scheduleFileRef = useRef<HTMLInputElement>(null);
   const { data: hackathons } = useHackathons();
   const { data: phases, isLoading } = usePhases();
   const createPhase = useCreatePhase();
@@ -109,6 +122,7 @@ export default function AdminPhases() {
   const deletePhase = useDeletePhase();
   const [open, setOpen] = useState(false);
   const [hackathonFilter, setHackathonFilter] = useState<string>("all");
+  const [uploadingSchedule, setUploadingSchedule] = useState(false);
   const [tasksPhase, setTasksPhase] = useState<any>(null);
   const [editPhaseItem, setEditPhaseItem] = useState<any>(null);
   const [name, setName] = useState("");
@@ -182,15 +196,58 @@ export default function AdminPhases() {
     }
   };
 
+  const handleDownloadScheduleDoc = () => {
+    const targetHackId = hackathonFilter !== "all" ? hackathonFilter : hackathons?.[0]?.id;
+    const targetHack = hackathons?.find((h: any) => h.id === targetHackId);
+    const matchingPhases = targetHackId
+      ? (phases || []).filter((p: any) => p.hackathon_id === targetHackId).map((p: any, idx: number) => normalizeDbPhaseToSlot(p, idx))
+      : [];
+    downloadSampleScheduleXlsx(targetHack?.name, matchingPhases);
+    toast.success(matchingPhases.length > 0 ? `Downloaded schedule for "${targetHack?.name}"` : "Downloaded sample schedule template!");
+  };
+
+  const handleUploadScheduleDoc = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const targetHackId = hackathonFilter !== "all" ? hackathonFilter : hackathons?.[0]?.id;
+    if (!targetHackId) {
+      toast.error("Create or select a hackathon filter first before uploading a schedule.");
+      if (scheduleFileRef.current) scheduleFileRef.current.value = "";
+      return;
+    }
+    setUploadingSchedule(true);
+    try {
+      const { slots, errors } = await parseScheduleFile(file);
+      if (slots.length === 0 || errors.length > 0) {
+        toast.error(errors[0] || "Invalid schedule file");
+        return;
+      }
+      await fetchApi(`/admin/hackathons/${targetHackId}/apply-schedule`, {
+        method: "POST",
+        body: JSON.stringify({ slots, replace_existing: true, sync_hackathon_dates: true }),
+      });
+      qc.invalidateQueries({ queryKey: ["phases"] });
+      qc.invalidateQueries({ queryKey: ["hackathons"] });
+      qc.invalidateQueries({ queryKey: ["my-assigned-teams"] });
+      const targetHack = hackathons?.find((h: any) => h.id === targetHackId);
+      toast.success(`Schedule applied to "${targetHack?.name || "hackathon"}" across all areas! 🎉`);
+    } catch (err: any) {
+      toast.error(err.message || "Failed to apply schedule");
+    } finally {
+      setUploadingSchedule(false);
+      if (scheduleFileRef.current) scheduleFileRef.current.value = "";
+    }
+  };
+
   return (
     <DashboardLayout>
       <div className="space-y-6">
         <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h1 className="text-2xl font-bold">Phases</h1>
-            <p className="text-muted-foreground text-sm">Configure hackathon phases, timers, and tasks.</p>
+            <h1 className="text-2xl font-bold">Phases & Schedule</h1>
+            <p className="text-muted-foreground text-sm">Configure hackathon phases, schedule slots, timers, and tasks.</p>
           </div>
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2">
             <Select value={hackathonFilter} onValueChange={setHackathonFilter}>
               <SelectTrigger className="w-52 bg-background/50 border-border/50 rounded-xl">
                 <SelectValue placeholder="All Hackathons" />
@@ -202,6 +259,28 @@ export default function AdminPhases() {
                 ))}
               </SelectContent>
             </Select>
+            <Button variant="outline" size="sm" onClick={handleDownloadScheduleDoc} className="rounded-xl gap-1.5 h-10">
+              <Download className="h-4 w-4" /> Sample / Export (.xlsx)
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={uploadingSchedule}
+              onClick={() => {
+                if (hackathonFilter === "all" && (hackathons?.length || 0) > 1) {
+                  toast.info("Select a specific hackathon in the dropdown first so we know which hackathon to update.");
+                  return;
+                }
+                scheduleFileRef.current?.click();
+              }}
+              className="rounded-xl gap-1.5 h-10"
+            >
+              <Upload className="h-4 w-4" /> {uploadingSchedule ? "Applying..." : "Upload Schedule"}
+            </Button>
+            <input ref={scheduleFileRef} type="file" accept=".xlsx,.xls,.csv" onChange={handleUploadScheduleDoc} className="hidden" />
+            <Button variant="outline" size="sm" onClick={() => navigate(hackathonFilter !== "all" ? `/admin/setup-wizard?hackathonId=${hackathonFilter}` : "/admin/setup-wizard")} className="rounded-xl gap-1.5 h-10">
+              <Wand2 className="h-4 w-4 text-primary" /> Setup Wizard
+            </Button>
             <Dialog open={open} onOpenChange={setOpen}>
             <DialogTrigger asChild>
               <Button className="bg-gradient-to-r from-primary to-neon-blue hover:opacity-90 text-primary-foreground rounded-xl gap-2">
@@ -257,13 +336,21 @@ export default function AdminPhases() {
           </div>
         </motion.div>
 
+        {hackathonFilter !== "all" && phases && phases.filter((p: any) => p.hackathon_id === hackathonFilter).length > 0 && (
+          <HackathonScheduleTimeline
+            phases={phases.filter((p: any) => p.hackathon_id === hackathonFilter)}
+            title="Live Schedule Timeline"
+            compact
+          />
+        )}
+
         {isLoading ? (
           <div className="flex justify-center py-12">
             <div className="h-8 w-8 border-2 border-primary border-t-transparent rounded-full animate-spin" />
           </div>
         ) : !phases || phases.filter((p: any) => hackathonFilter === "all" || p.hackathon_id === hackathonFilter).length === 0 ? (
           <Card className="glass-card p-8 text-center">
-            <p className="text-muted-foreground">No phases yet. Create your first one!</p>
+            <p className="text-muted-foreground">No phases yet. Create your first one or upload a schedule document!</p>
           </Card>
         ) : (
           <div className="space-y-4">
@@ -281,6 +368,11 @@ export default function AdminPhases() {
                           {phase.hackathon_name && (
                             <Badge variant="outline" className="text-[10px] border-primary/30 text-primary">
                               {phase.hackathon_name}
+                            </Badge>
+                          )}
+                          {phase.slot_type && (
+                            <Badge variant="outline" className={`text-[10px] ${SLOT_TYPE_OPTIONS.find((o) => o.value === phase.slot_type)?.colorClass || ""}`}>
+                              {SLOT_TYPE_OPTIONS.find((o) => o.value === phase.slot_type)?.label || phase.slot_type}
                             </Badge>
                           )}
                         </div>

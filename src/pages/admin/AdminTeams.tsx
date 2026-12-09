@@ -4,11 +4,12 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { motion, AnimatePresence } from "framer-motion";
-import { Download, Trash2, Users, ChevronDown, ChevronUp } from "lucide-react";
+import { Download, Trash2, Users, ChevronDown, ChevronUp, FileSpreadsheet } from "lucide-react";
 import { useAdminTeams, useAdminDeleteTeam, useRemoveTeamMember } from "@/hooks/useData";
 import { toast } from "sonner";
 import React, { useState } from "react";
 import * as XLSX from "xlsx";
+import { downloadMasterExcel } from "@/lib/exportMasterExcel";
 
 export default function AdminTeams() {
   const { data: teams, isLoading } = useAdminTeams();
@@ -69,14 +70,29 @@ export default function AdminTeams() {
   return (
     <DashboardLayout>
       <div className="space-y-6">
-        <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} className="flex justify-between items-center">
+        <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} className="flex flex-wrap justify-between items-center gap-3">
           <div>
             <h1 className="text-2xl font-bold">Teams & Participants</h1>
             <p className="text-muted-foreground text-sm">Manage all teams across all hackathons.</p>
           </div>
-          <Button onClick={handleExportCSV} variant="outline" className="gap-2 rounded-xl">
-            <Download className="h-4 w-4" /> Export Excel
-          </Button>
+          <div className="flex flex-wrap gap-2">
+            <Button
+              onClick={async () => {
+                try {
+                  const res = await downloadMasterExcel();
+                  toast.success(`Master Excel downloaded (${res.participantsCount} participants, ${res.teamsCount} teams)!`);
+                } catch (err: any) {
+                  toast.error(err.message || "Export failed");
+                }
+              }}
+              className="gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white"
+            >
+              <FileSpreadsheet className="h-4 w-4" /> Download Master Data (.xlsx)
+            </Button>
+            <Button onClick={handleExportCSV} variant="outline" className="gap-2 rounded-xl">
+              <Download className="h-4 w-4" /> Export Basic Teams
+            </Button>
+          </div>
         </motion.div>
 
         <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.1 }}>

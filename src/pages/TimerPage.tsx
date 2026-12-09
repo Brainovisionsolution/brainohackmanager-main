@@ -1,6 +1,7 @@
 import { useState, useEffect } from "react";
 import { fetchApi } from "@/integrations/api";
 import { motion } from "framer-motion";
+import { HackathonScheduleTimeline } from "@/components/HackathonScheduleTimeline";
 
 function parseTimeLeft(targetDate: string) {
   const diff = new Date(targetDate).getTime() - new Date().getTime();
@@ -16,6 +17,7 @@ function parseTimeLeft(targetDate: string) {
 export default function TimerPage() {
   const [activeHackathon, setActiveHackathon] = useState<any>(null);
   const [activePhase, setActivePhase] = useState<any>(null);
+  const [phases, setPhases] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
 
   const [hackathonTime, setHackathonTime] = useState({ days: 0, hours: 0, minutes: 0, seconds: 0 });
@@ -29,6 +31,7 @@ export default function TimerPage() {
         if (mounted) {
           setActiveHackathon(data.hackathon || null);
           setActivePhase(data.phase || null);
+          setPhases(data.phases || []);
         }
       } catch (_) {
         // Ignore transient network errors
@@ -113,6 +116,12 @@ export default function TimerPage() {
               {renderTimerBlock("Minutes", phaseTime.minutes)}
               {renderTimerBlock("Seconds", phaseTime.seconds)}
             </div>
+          </div>
+        )}
+
+        {phases.length > 0 && (
+          <div className="pt-8">
+            <HackathonScheduleTimeline phases={phases} title={`${activeHackathon.name} Schedule`} compact />
           </div>
         )}
       </motion.div>

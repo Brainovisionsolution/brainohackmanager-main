@@ -10,6 +10,7 @@ import { Badge } from "@/components/ui/badge";
 import { motion } from "framer-motion";
 import { useState, useEffect } from "react";
 import { useMyTeam, useCreateSubmission, usePhases, useSubmissions, useHackathons, useEvaluationsBySubmission } from "@/hooks/useData";
+import { isEvaluableSlot } from "@/lib/scheduleUtils";
 import { API_URL } from "@/integrations/api";
 import { toast } from "sonner";
 import { CountdownTimer } from "@/components/CountdownTimer";
@@ -84,6 +85,9 @@ export default function StudentSubmissions() {
     }
   }, [resubmitId, resubmitPhase, submissions]);
 
+  const submittablePhases = (phases || []).filter(
+    (p: any) => isEvaluableSlot(p) || submissions?.some((s: any) => s.phase_id === p.id)
+  );
   const currentPhase = phases?.find((p) => p.id === selectedPhase);
   const isPhaseExpired = currentPhase?.end_date ? new Date(currentPhase.end_date).getTime() < Date.now() : false;
   const isPhaseActive = currentPhase?.is_active ?? false;
@@ -217,7 +221,7 @@ export default function StudentSubmissions() {
         </motion.div>
 
         {/* Phase Progress Overview */}
-        {phases && phases.length > 0 && (
+        {submittablePhases.length > 0 && (
           <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.05 }}>
             <Card className="glass-card">
               <CardHeader className="pb-3">
@@ -225,13 +229,14 @@ export default function StudentSubmissions() {
               </CardHeader>
               <CardContent>
                 <div className="space-y-2">
-                  {phases.map((p) => {
+                  {submittablePhases.map((p) => {
                     const sub = submissions?.find((s) => s.phase_id === p.id);
                     const status = !sub ? "not_started" : sub.status;
                     const statusConfig: Record<string, { icon: any; className: string; label: string }> = {
                       not_started: { icon: Circle, className: "text-muted-foreground border-border/50", label: "Not Started" },
                       draft: { icon: Circle, className: "text-muted-foreground border-border/50", label: "Draft" },
                       submitted: { icon: CheckCircle, className: "status-completed", label: "Submitted" },
+                      onsite: { icon: CheckCircle, className: "border-cyan-500/40 text-cyan-400 bg-cyan-500/10", label: "Evaluated On-Site" },
                       rejected: { icon: AlertCircle, className: "bg-destructive/20 text-destructive border-destructive/30", label: "Rejected" },
                     };
                     const config = statusConfig[status] || statusConfig.not_started;
@@ -285,7 +290,7 @@ export default function StudentSubmissions() {
                       <SelectValue placeholder="Select phase" />
                     </SelectTrigger>
                     <SelectContent className="glass-card">
-                      {(phases || []).map((p) => {
+                      {submittablePhases.map((p) => {
                         const isSubbed = submissions?.some((s) => s.phase_id === p.id && s.status !== "rejected");
                         return (
                           <SelectItem key={p.id} value={p.id}>

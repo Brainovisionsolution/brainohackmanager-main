@@ -5,9 +5,11 @@ import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
-import { Check, X, UserPlus, Filter } from "lucide-react";
+import { Check, X, UserPlus, Filter, Building2, Wand2 } from "lucide-react";
 import { motion } from "framer-motion";
-import { useJoinRequests, useUpdateJoinRequest, useHackathons } from "@/hooks/useData";
+import { useJoinRequests, useUpdateJoinRequest, useHackathons, useCollegeInquiries, useUpdateCollegeInquiry } from "@/hooks/useData";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import { useState } from "react";
 import {
@@ -25,10 +27,13 @@ import {
 } from "@/components/ui/dialog";
 
 export default function AdminJoinRequests() {
+  const navigate = useNavigate();
   const [hackathonFilter, setHackathonFilter] = useState<string>("all");
   const { data: hackathons } = useHackathons();
   const { data: requests, isLoading } = useJoinRequests(hackathonFilter !== "all" ? hackathonFilter : undefined);
+  const { data: collegeInquiries, isLoading: loadingInquiries } = useCollegeInquiries();
   const updateRequest = useUpdateJoinRequest();
+  const updateInquiry = useUpdateCollegeInquiry();
 
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [rejectDialogOpen, setRejectDialogOpen] = useState(false);
@@ -118,13 +123,23 @@ export default function AdminJoinRequests() {
   const statusClass = (s: string) =>
     s === "approved" ? "status-completed" : s === "rejected" ? "bg-destructive/20 text-destructive border-destructive/30" : "status-pending";
 
+  const pendingInquiriesCount = (collegeInquiries || []).filter((c: any) => c.status === "pending").length;
+
   return (
     <DashboardLayout>
       <div className="space-y-6">
         <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }}>
-          <h1 className="text-2xl font-bold">Join Requests</h1>
-          <p className="text-muted-foreground text-sm">Approve or reject student requests to join hackathons.</p>
+          <h1 className="text-2xl font-bold">Join & Hosting Requests</h1>
+          <p className="text-muted-foreground text-sm">Approve student requests to join hackathons or review college requests to conduct new events.</p>
         </motion.div>
+
+        <Tabs defaultValue="students" className="space-y-4">
+          <TabsList>
+            <TabsTrigger value="students">Student Join Requests ({pendingRequests.length} pending)</TabsTrigger>
+            <TabsTrigger value="colleges">College Hosting Requests ({pendingInquiriesCount} pending)</TabsTrigger>
+          </TabsList>
+
+          <TabsContent value="students" className="space-y-4">
 
         {/* Filters & Bulk Actions */}
         <div className="flex flex-wrap items-center gap-3">
@@ -222,6 +237,89 @@ export default function AdminJoinRequests() {
             ))}
           </div>
         )}
+          </TabsContent>
+
+          <TabsContent value="colleges" className="space-y-3">
+            {loadingInquiries ? (
+              <div className="flex justify-center py-12">
+                <div className="h-8 w-8 border-2 border-primary border-t-transparent rounded-full animate-spin" />
+              </div>
+            ) : !collegeInquiries || collegeInquiries.length === 0 ? (
+              <Card className="glass-card p-8 text-center">
+                <p className="text-muted-foreground">No college hosting requests yet.</p>
+              </Card>
+            ) : (
+              collegeInquiries.map((inq: any) => (
+                <Card key={inq.id} className="glass-card-hover">
+                  <CardContent className="p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
+                    <div className="flex items-start gap-3">
+                      <Building2 className="h-5 w-5 text-primary mt-1 shrink-0" />
+                      <div className="space-y-1">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <p className="font-semibold">{inq.proposed_title}</p>
+                          <Badge variant="outline" className={statusClass(inq.status)}>{inq.status}</Badge>
+                        </div>
+                        <p className="text-sm text-muted-foreground">
+                          {inq.college_name} • Coordinator: {inq.contact_name} ({inq.email}{inq.phone ? `, ${inq.phone}` : ""})
+                        </p>
+                        <p className="text-xs text-muted-foreground">
+                          Expected: {inq.expected_participants || 100} participants
+                          {inq.preferred_date ? ` • Preferred Date: ${new Date(inq.preferred_date).toLocaleString()}` : ""}
+                          {inq.domains_interest ? ` • Tracks: ${inq.domains_interest}` : ""}
+                        </p>
+                        {inq.message && <p className="text-xs text-muted-foreground/90 italic">"{inq.message}"</p>}
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="rounded-xl gap-1.5 text-xs"
+                        onClick={async () => {
+                          await updateInquiry.mutateAsync({ id: inq.id, status: "approved" });
+                          const params = new URLSearchParams({
+                            title: inq.proposed_title,
+                            college: inq.college_name,
+                            ...(inq.preferred_date ? { startDate: inq.preferred_date } : {}),
+                          });
+                          navigate(`/admin/setup-wizard?${params.toString()}`);
+                        }}
+                      >
+                        <Wand2 className="h-3.5 w-3.5 text-primary" /> Approve & Launch in Wizard
+                      </Button>
+                      {inq.status === "pending" && (
+                        <>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="h-8 w-8 p-0 text-success border-success/30 hover:bg-success/20"
+                            onClick={async () => {
+                              await updateInquiry.mutateAsync({ id: inq.id, status: "approved" });
+                              toast.success("College request approved!");
+                            }}
+                          >
+                            <Check className="h-4 w-4" />
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="h-8 w-8 p-0 text-destructive border-destructive/30 hover:bg-destructive/20"
+                            onClick={async () => {
+                              await updateInquiry.mutateAsync({ id: inq.id, status: "rejected" });
+                              toast.info("College request rejected");
+                            }}
+                          >
+                            <X className="h-4 w-4" />
+                          </Button>
+                        </>
+                      )}
+                    </div>
+                  </CardContent>
+                </Card>
+              ))
+            )}
+          </TabsContent>
+        </Tabs>
       </div>
 
       {/* Rejection Reason Dialog */}
