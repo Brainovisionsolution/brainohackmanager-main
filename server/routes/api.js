@@ -1,0 +1,1362 @@
+const express = require('express');
+const crypto = require('crypto');
+const db = require('../db');
+const { authenticateToken, requireRole } = require('../middleware/authMiddleware');
+
+const router = express.Router();
+
+// Helper to build safe UPDATE statements with explicit column allowlists
+const BOOLEAN_FIELDS = new Set([
+    'is_active', 'leaderboard_published', 'results_locked', 'timer_enabled',
+    'marks_visible', 'feedback_visible', 'phase_scores_visible', 'is_required'
+]);
+
+function buildSafeUpdate(body, allowedColumns) {
+    const entries = Object.entries(body).filter(([k]) => allowedColumns.includes(k));
+    if (entries.length === 0) return null;
+    const setClauses = entries.map(([k]) => `${k} = ?`);
+    const values = entries.map(([k, v]) => {
+        if (BOOLEAN_FIELDS.has(k) && typeof v === 'boolean') return v ? 1 : 0;
+        return v;
+    });
+    return { setClause: setClauses.join(', '), values };
+}
+
+// Public routes (no auth required)
+router.get('/public/timer', async (req, res) => {
+    try {
+        const hackathon = await db.getOne(
+            'SELECT id, name, start_date, end_date, timer_enabled, is_active FROM hackathons WHERE is_active = 1 ORDER BY created_at DESC LIMIT 1'
+        );
+        if (!hackathon) return res.json({ hackathon: null, phase: null });
+        const phase = await db.getOne(
+            'SELECT id, name, start_date, end_date, timer_enabled, is_active FROM phases WHERE hackathon_id = ? AND is_active = 1 ORDER BY sort_order LIMIT 1',
+            [hackathon.id]
+        );
+        res.json({ hackathon, phase: phase || null });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+router.get('/team-invites/:token', async (req, res) => {
+    try {
+        const { token } = req.params;
+        const sql = `SELECT i.*, t.name as team_name, t.hackathon_id, d.name as domain_name, h.max_team_size,
+                     (SELECT COUNT(*) FROM team_members WHERE team_id = i.team_id) as member_count
+                     FROM team_invites i 
+                     JOIN teams t ON i.team_id = t.id 
+                     LEFT JOIN domains d ON t.domain_id = d.id
+                     JOIN hackathons h ON t.hackathon_id = h.id
+                     WHERE i.code = ?`;
+        const invite = await db.getOne(sql, [token]);
+        if (!invite) return res.status(404).json({ error: 'Invite not found' });
+        if (invite.expires_at && new Date(invite.expires_at).getTime() < Date.now()) {
+            return res.status(410).json({ error: 'Invite expired' });
+        }
+        if (invite.max_uses && invite.uses >= invite.max_uses) {
+            return res.status(410).json({ error: 'Invite expired' });
+        }
+        res.json(invite);
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+router.use(authenticateToken);
+
+// Helper to execute simple CRUD
+const getAll = (table) => async (req, res) => {
+    try {
+        const rows = await db.query(`SELECT * FROM ${table} ORDER BY created_at DESC`);
+        res.json(rows);
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+};
+
+// Hackathons
+router.get('/hackathons', getAll('hackathons'));
+router.post('/hackathons', requireRole('admin'), async (req, res) => {
+    try {
+        const id = crypto.randomUUID();
+        const { name, description, start_date, end_date, winner_count, max_team_size, instructions, registration_deadline, phases } = req.body;
+        if (!name || !String(name).trim()) return res.status(400).json({ error: 'Hackathon name is required' });
+        await db.execute(
+            'INSERT INTO hackathons (id, name, description, start_date, end_date, winner_count, max_team_size, instructions, registration_deadline, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            [id, String(name).trim(), description || null, start_date || null, end_date || null, winner_count || 3, max_team_size || 4, instructions || null, registration_deadline || null, req.user.id]
+        );
+
+        if (Array.isArray(phases) && phases.length > 0) {
+            for (let i = 0; i < phases.length; i++) {
+                const p = phases[i];
+                const phaseId = crypto.randomUUID();
+                await db.execute(
+                    'INSERT INTO phases (id, name, description, hackathon_id, max_marks, start_date, end_date, timer_enabled, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    [phaseId, p.name, p.description || '', id, p.max_marks ?? 100, p.start_date || null, p.end_date || null, p.timer_enabled === false ? 0 : 1, i + 1]
+                );
+            }
+        }
+
+        res.json({ id, name, description, start_date, end_date });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+router.get('/hackathons/:id', async (req, res) => {
+    try {
+        const row = await db.getOne('SELECT * FROM hackathons WHERE id = ?', [req.params.id]);
+        if (!row) return res.status(404).json({ error: 'Hackathon not found' });
+        res.json(row);
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+router.put('/hackathons/:id', requireRole('admin'), async (req, res) => {
+    try {
+        const allowed = [
+            'name', 'description', 'start_date', 'end_date', 'is_active',
+            'winner_count', 'leaderboard_published', 'results_locked', 'timer_enabled',
+            'max_team_size', 'instructions', 'registration_deadline',
+            'marks_visible', 'feedback_visible', 'phase_scores_visible'
+        ];
+        const parsed = buildSafeUpdate(req.body, allowed);
+        if (!parsed) return res.status(400).json({ error: 'No valid fields to update' });
+        await db.execute(`UPDATE hackathons SET ${parsed.setClause}, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [...parsed.values, req.params.id]);
+        res.json({ success: true });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+router.delete('/hackathons/:id', requireRole('admin'), async (req, res) => {
+    try {
+        await db.execute('DELETE FROM hackathons WHERE id = ?', [req.params.id]);
+        res.json({ success: true });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// Domains
+router.get('/domains', async (req, res) => {
+    try {
+        const { hackathon_id } = req.query;
+        let sql = 'SELECT * FROM domains ORDER BY name';
+        let params = [];
+        if (hackathon_id) { sql = 'SELECT * FROM domains WHERE hackathon_id = ? ORDER BY name'; params = [hackathon_id]; }
+        res.json(await db.query(sql, params));
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+router.post('/domains', requireRole('admin'), async (req, res) => {
+    try {
+        const id = crypto.randomUUID();
+        const { name, description, hackathon_id } = req.body;
+        if (!name || !hackathon_id) return res.status(400).json({ error: 'name and hackathon_id are required' });
+        await db.execute('INSERT INTO domains (id, name, description, hackathon_id) VALUES (?, ?, ?, ?)', [id, name, description || null, hackathon_id]);
+        res.json({ id, name, description, hackathon_id });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+router.delete('/domains/:id', requireRole('admin'), async (req, res) => {
+    try {
+        await db.execute('DELETE FROM domains WHERE id = ?', [req.params.id]);
+        res.json({ success: true });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+router.put('/domains/:id', requireRole('admin'), async (req, res) => {
+    try {
+        const allowed = ['name', 'description', 'evaluation_schema', 'hackathon_id'];
+        const parsed = buildSafeUpdate(req.body, allowed);
+        if (!parsed) return res.status(400).json({ error: 'No valid fields to update' });
+        await db.execute(`UPDATE domains SET ${parsed.setClause} WHERE id = ?`, [...parsed.values, req.params.id]);
+        res.json({ success: true });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// Phases
+router.get('/phases', async (req, res) => {
+    try {
+        const { hackathon_id } = req.query;
+        let sql = 'SELECT p.*, h.name as hackathon_name FROM phases p LEFT JOIN hackathons h ON p.hackathon_id = h.id ORDER BY p.sort_order';
+        let params = [];
+        if (hackathon_id) {
+            sql = 'SELECT p.*, h.name as hackathon_name FROM phases p LEFT JOIN hackathons h ON p.hackathon_id = h.id WHERE p.hackathon_id = ? ORDER BY p.sort_order';
+            params = [hackathon_id];
+        }
+        res.json(await db.query(sql, params));
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+router.post('/phases', requireRole('admin'), async (req, res) => {
+    try {
+        const id = crypto.randomUUID();
+        const { name, description, hackathon_id, max_marks, start_date, end_date, timer_enabled, sort_order } = req.body;
+        if (!name || !hackathon_id) return res.status(400).json({ error: 'name and hackathon_id are required' });
+        await db.execute(
+            'INSERT INTO phases (id, name, description, hackathon_id, max_marks, start_date, end_date, timer_enabled, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            [id, name, description || null, hackathon_id, max_marks ?? 100, start_date || null, end_date || null, timer_enabled === false || timer_enabled === 0 ? 0 : 1, sort_order || 0]
+        );
+        res.json({ id, name, hackathon_id });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+router.put('/phases/:id', requireRole('admin'), async (req, res) => {
+    try {
+        const allowed = ['name', 'description', 'max_marks', 'start_date', 'end_date', 'timer_enabled', 'is_active', 'sort_order', 'task_schema'];
+        const parsed = buildSafeUpdate(req.body, allowed);
+        if (!parsed) return res.status(400).json({ error: 'No valid fields to update' });
+        await db.execute(`UPDATE phases SET ${parsed.setClause} WHERE id = ?`, [...parsed.values, req.params.id]);
+        res.json({ success: true });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+router.delete('/phases/:id', requireRole('admin'), async (req, res) => {
+    try {
+        await db.execute('DELETE FROM phases WHERE id = ?', [req.params.id]);
+        res.json({ success: true });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// Admin Teams Management
+router.get('/admin/teams', requireRole('admin'), async (req, res) => {
+    try {
+        const sql = `
+            SELECT t.*, h.name as hackathon_name, d.name as domain_name, p.full_name as leader_name, u.email as leader_email
+            FROM teams t
+            LEFT JOIN hackathons h ON t.hackathon_id = h.id
+            LEFT JOIN domains d ON t.domain_id = d.id
+            LEFT JOIN profiles p ON t.created_by = p.user_id
+            LEFT JOIN users u ON t.created_by = u.id
+            ORDER BY t.created_at DESC
+        `;
+        const teams = await db.query(sql);
+
+        const memberSql = `
+            SELECT tm.*, p.full_name, p.avatar_url, u.email as profile_email
+            FROM team_members tm
+            LEFT JOIN profiles p ON tm.user_id = p.user_id
+            LEFT JOIN users u ON tm.user_id = u.id
+        `;
+        const allMembers = await db.query(memberSql);
+
+        const formatted = teams.map(t => {
+            const members = allMembers.filter(m => m.team_id === t.id).map(m => ({
+                id: m.id,
+                user_id: m.user_id,
+                is_leader: m.is_leader === 1,
+                college_name: m.college_name,
+                phone: m.phone,
+                department: m.department,
+                email: m.email || m.profile_email,
+                country_code: m.country_code,
+                profiles: {
+                    full_name: m.full_name,
+                    avatar_url: m.avatar_url
+                }
+            }));
+            return {
+                ...t,
+                hackathons: { name: t.hackathon_name },
+                domains: { name: t.domain_name },
+                members
+            };
+        });
+
+        res.json(formatted);
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+router.delete('/admin/teams/:id', requireRole('admin'), async (req, res) => {
+    try {
+        await db.execute('DELETE FROM teams WHERE id = ?', [req.params.id]);
+        res.json({ success: true });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// Teams
+router.get('/teams', async (req, res) => {
+    try {
+        const { hackathon_id } = req.query;
+        let sql = 'SELECT t.*, d.name as domain_name FROM teams t LEFT JOIN domains d ON t.domain_id = d.id ORDER BY t.created_at DESC';
+        let params = [];
+        if (hackathon_id) { sql = 'SELECT t.*, d.name as domain_name FROM teams t LEFT JOIN domains d ON t.domain_id = d.id WHERE t.hackathon_id = ? ORDER BY t.created_at DESC'; params = [hackathon_id]; }
+        res.json(await db.query(sql, params));
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+router.post('/teams', requireRole('student', 'admin'), async (req, res) => {
+    try {
+        const { name, hackathon_id, domain_id } = req.body;
+        if (!name || !String(name).trim() || !hackathon_id) {
+            return res.status(400).json({ error: 'Team name and hackathon_id are required' });
+        }
+
+        if (req.user.role === 'student') {
+            const joinReq = await db.getOne(
+                'SELECT status FROM hackathon_join_requests WHERE hackathon_id = ? AND user_id = ?',
+                [hackathon_id, req.user.id]
+            );
+            if (!joinReq || joinReq.status !== 'approved') {
+                return res.status(403).json({ error: 'Your hackathon join request must be approved before creating a team.' });
+            }
+            const existingMembership = await db.getOne(
+                'SELECT tm.id FROM team_members tm JOIN teams t ON tm.team_id = t.id WHERE t.hackathon_id = ? AND tm.user_id = ?',
+                [hackathon_id, req.user.id]
+            );
+            if (existingMembership) {
+                return res.status(400).json({ error: 'You are already in a team for this hackathon.' });
+            }
+        }
+
+        const teamId = crypto.randomUUID();
+        await db.execute(
+            'INSERT INTO teams (id, name, hackathon_id, domain_id, created_by) VALUES (?, ?, ?, ?, ?)',
+            [teamId, String(name).trim(), hackathon_id, domain_id || null, req.user.id]
+        );
+
+        const memberId = crypto.randomUUID();
+        await db.execute(
+            'INSERT INTO team_members (id, team_id, user_id, is_leader) VALUES (?, ?, ?, ?)',
+            [memberId, teamId, req.user.id, 1]
+        );
+
+        res.status(201).json({ id: teamId, name: String(name).trim() });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+router.get('/my-team', async (req, res) => {
+    try {
+        const { hackathon_id } = req.query;
+        const sql = `SELECT tm.team_id, tm.is_leader, t.*, d.name as domain_name, h.name as hackathon_name 
+                     FROM team_members tm 
+                     JOIN teams t ON tm.team_id = t.id 
+                     LEFT JOIN domains d ON t.domain_id = d.id
+                     LEFT JOIN hackathons h ON t.hackathon_id = h.id
+                     WHERE tm.user_id = ?`;
+        const memberships = await db.query(sql, [req.user.id]);
+
+        const formatted = memberships.map(m => ({
+            id: m.team_id,
+            team_id: m.team_id,
+            is_leader: m.is_leader === 1,
+            user_id: req.user.id,
+            teams: {
+                id: m.id,
+                name: m.name,
+                hackathon_id: m.hackathon_id,
+                domain_id: m.domain_id,
+                created_by: m.created_by,
+                domain_name: m.domain_name,
+                hackathon_name: m.hackathon_name
+            }
+        }));
+
+        let filtered = formatted;
+        if (hackathon_id) {
+            filtered = formatted.filter(m => m.teams.hackathon_id === hackathon_id);
+        }
+        if (filtered.length === 0) return res.json(null);
+        const primary = filtered[0];
+
+        const members = await db.query(`
+            SELECT tm.id, tm.user_id, tm.is_leader, tm.joined_at, tm.college_name, tm.department, p.full_name, p.avatar_url 
+            FROM team_members tm 
+            LEFT JOIN profiles p ON tm.user_id = p.user_id 
+            WHERE tm.team_id = ?`, [primary.team_id]);
+
+        const formattedMembers = members.map(mem => ({
+            ...mem,
+            is_leader: mem.is_leader === 1,
+            profiles: {
+                full_name: mem.full_name,
+                avatar_url: mem.avatar_url
+            }
+        }));
+
+        res.json({ ...primary, members: formattedMembers, allTeams: formatted });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+router.post('/team-members', async (req, res) => {
+    try {
+        const { team_id, user_id, is_leader } = req.body;
+        if (!team_id || !user_id) return res.status(400).json({ error: 'team_id and user_id are required' });
+
+        const team = await db.getOne('SELECT t.*, h.max_team_size FROM teams t JOIN hackathons h ON t.hackathon_id = h.id WHERE t.id = ?', [team_id]);
+        if (!team) return res.status(404).json({ error: 'Team not found' });
+
+        if (req.user.role !== 'admin') {
+            const leader = await db.getOne('SELECT id FROM team_members WHERE team_id = ? AND user_id = ? AND is_leader = 1', [team_id, req.user.id]);
+            if (!leader) return res.status(403).json({ error: 'Only the team leader or admin can add members.' });
+        }
+
+        const countRow = await db.getOne('SELECT COUNT(*) as cnt FROM team_members WHERE team_id = ?', [team_id]);
+        if (countRow.cnt >= (team.max_team_size || 4)) {
+            return res.status(400).json({ error: `Team is full (max ${team.max_team_size || 4} members).` });
+        }
+
+        const alreadyInHackathon = await db.getOne(
+            'SELECT tm.id FROM team_members tm JOIN teams t ON tm.team_id = t.id WHERE t.hackathon_id = ? AND tm.user_id = ?',
+            [team.hackathon_id, user_id]
+        );
+        if (alreadyInHackathon) {
+            return res.status(400).json({ error: 'User is already in a team for this hackathon.' });
+        }
+
+        const id = crypto.randomUUID();
+        await db.execute('INSERT INTO team_members (id, team_id, user_id, is_leader) VALUES (?, ?, ?, ?)', [id, team_id, user_id, is_leader ? 1 : 0]);
+        res.json({ success: true, id });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+router.delete('/team-members/:id', async (req, res) => {
+    try {
+        const member = await db.getOne('SELECT * FROM team_members WHERE id = ?', [req.params.id]);
+        if (!member) return res.status(404).json({ error: 'Team member not found' });
+
+        if (req.user.role !== 'admin') {
+            const isSelf = member.user_id === req.user.id;
+            const isLeader = await db.getOne('SELECT id FROM team_members WHERE team_id = ? AND user_id = ? AND is_leader = 1', [member.team_id, req.user.id]);
+            if (!isSelf && !isLeader) {
+                return res.status(403).json({ error: 'Not authorized to remove this team member.' });
+            }
+        }
+
+        await db.execute('DELETE FROM team_members WHERE id = ?', [req.params.id]);
+        res.json({ success: true });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+router.post('/team-invites', async (req, res) => {
+    try {
+        const { team_id } = req.body;
+        if (!team_id) return res.status(400).json({ error: 'team_id is required' });
+
+        if (req.user.role !== 'admin') {
+            const leader = await db.getOne('SELECT id FROM team_members WHERE team_id = ? AND user_id = ? AND is_leader = 1', [team_id, req.user.id]);
+            if (!leader) return res.status(403).json({ error: 'Only the team leader can generate invite links.' });
+        }
+
+        const team = await db.getOne('SELECT h.max_team_size FROM teams t JOIN hackathons h ON t.hackathon_id = h.id WHERE t.id = ?', [team_id]);
+        const maxUses = Math.max(team?.max_team_size || 4, 10);
+        const token = crypto.randomBytes(16).toString('hex');
+        const id = crypto.randomUUID();
+        const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+
+        await db.execute(
+            'INSERT INTO team_invites (id, team_id, code, max_uses, uses, expires_at, created_by) VALUES (?, ?, ?, ?, 0, ?, ?)',
+            [id, team_id, token, maxUses, expiresAt, req.user.id]
+        );
+        res.json({ token, expires_at: expiresAt });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+router.delete('/team-invites/team/:teamId', async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            const leader = await db.getOne('SELECT id FROM team_members WHERE team_id = ? AND user_id = ? AND is_leader = 1', [req.params.teamId, req.user.id]);
+            if (!leader) return res.status(403).json({ error: 'Only the team leader can deactivate invites.' });
+        }
+        await db.execute('DELETE FROM team_invites WHERE team_id = ?', [req.params.teamId]);
+        res.json({ success: true });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+router.get('/profiles/search', async (req, res) => {
+    try {
+        const { query } = req.query;
+        if (!query) return res.json([]);
+        const rows = await db.query(
+            `SELECT p.user_id, p.full_name 
+             FROM profiles p 
+             JOIN user_roles r ON p.user_id = r.user_id 
+             WHERE r.role = 'student' AND p.full_name LIKE ? 
+             LIMIT 10`,
+            [`%${query}%`]
+        );
+        res.json(rows);
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+router.post('/teams/join', requireRole('student'), async (req, res) => {
+    try {
+        const { team_id, invite_token, college_name, phone, department, email, country_code } = req.body;
+        if (!team_id) return res.status(400).json({ error: 'team_id is required' });
+
+        if (invite_token) {
+            const invite = await db.getOne('SELECT * FROM team_invites WHERE code = ? AND team_id = ?', [invite_token, team_id]);
+            if (!invite) return res.status(404).json({ error: 'Invite not found or deactivated.' });
+            if (invite.expires_at && new Date(invite.expires_at).getTime() < Date.now()) {
+                return res.status(410).json({ error: 'This invite has expired.' });
+            }
+            if (invite.max_uses && invite.uses >= invite.max_uses) {
+                return res.status(410).json({ error: 'This invite has reached its usage limit.' });
+            }
+        }
+
+        const team = await db.getOne('SELECT t.*, h.max_team_size FROM teams t JOIN hackathons h ON t.hackathon_id = h.id WHERE t.id = ?', [team_id]);
+        if (!team) return res.status(404).json({ error: 'Team not found' });
+
+        const alreadySameTeam = await db.getOne('SELECT id FROM team_members WHERE team_id = ? AND user_id = ?', [team_id, req.user.id]);
+        if (alreadySameTeam) return res.status(409).json({ error: 'You are already a member of this team.' });
+
+        const alreadyInHackathon = await db.getOne(
+            'SELECT tm.id FROM team_members tm JOIN teams t ON tm.team_id = t.id WHERE t.hackathon_id = ? AND tm.user_id = ?',
+            [team.hackathon_id, req.user.id]
+        );
+        if (alreadyInHackathon) return res.status(409).json({ error: 'You are already in another team for this hackathon.' });
+
+        const countRow = await db.getOne('SELECT COUNT(*) as cnt FROM team_members WHERE team_id = ?', [team_id]);
+        if (countRow.cnt >= (team.max_team_size || 4)) {
+            return res.status(400).json({ error: 'This team is full.' });
+        }
+
+        const id = crypto.randomUUID();
+        await db.execute(
+            'INSERT INTO team_members (id, team_id, user_id, is_leader, college_name, phone, department, email, country_code) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            [id, team_id, req.user.id, 0, college_name, phone, department, email, country_code]
+        );
+
+        if (invite_token) {
+            await db.execute('UPDATE team_invites SET uses = uses + 1 WHERE code = ?', [invite_token]);
+        }
+
+        res.json({ success: true });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// Submissions
+router.get('/submissions', async (req, res) => {
+    try {
+        const { team_id } = req.query;
+        if (!team_id) return res.json([]);
+        if (req.user.role === 'student') {
+            const member = await db.getOne('SELECT id FROM team_members WHERE team_id = ? AND user_id = ?', [team_id, req.user.id]);
+            if (!member) return res.status(403).json({ error: 'Not authorized to view this team\'s submissions.' });
+        } else if (req.user.role === 'jury') {
+            if (!req.user.approved) return res.status(403).json({ error: 'Jury approval pending.' });
+            const assigned = await db.getOne('SELECT id FROM team_jury_assignments WHERE team_id = ? AND jury_user_id = ?', [team_id, req.user.id]);
+            if (!assigned) return res.status(403).json({ error: 'Not assigned to this team.' });
+        }
+        const rows = await db.query(
+            'SELECT s.*, p.name as phase_name, p.max_marks FROM submissions s LEFT JOIN phases p ON s.phase_id = p.id WHERE s.team_id = ? ORDER BY s.created_at',
+            [team_id]
+        );
+        res.json(rows);
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+router.post('/submissions', requireRole('student', 'admin'), async (req, res) => {
+    try {
+        const { team_id, phase_id, submission_data } = req.body;
+        if (!team_id || !phase_id) return res.status(400).json({ error: 'team_id and phase_id are required' });
+
+        if (req.user.role === 'student') {
+            const member = await db.getOne('SELECT id FROM team_members WHERE team_id = ? AND user_id = ?', [team_id, req.user.id]);
+            if (!member) return res.status(403).json({ error: 'You are not a member of this team.' });
+        }
+
+        const phase = await db.getOne('SELECT * FROM phases WHERE id = ?', [phase_id]);
+        if (!phase) return res.status(404).json({ error: 'Phase not found' });
+        if (phase.end_date && new Date(phase.end_date).getTime() < Date.now()) {
+            return res.status(400).json({ error: 'This phase deadline has passed.' });
+        }
+
+        const jsonStr = typeof submission_data === 'string' ? submission_data : JSON.stringify(submission_data);
+        const existing = await db.getOne('SELECT id, status FROM submissions WHERE team_id = ? AND phase_id = ?', [team_id, phase_id]);
+
+        if (req.user.role === 'student' && !phase.is_active && existing?.status !== 'rejected') {
+            return res.status(400).json({ error: 'This phase is not active.' });
+        }
+
+        if (existing) {
+            await db.execute(
+                'UPDATE submissions SET submission_data = ?, status = ?, submitted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+                [jsonStr, 'submitted', existing.id]
+            );
+            return res.json({ id: existing.id, updated: true });
+        }
+        const id = crypto.randomUUID();
+        await db.execute(
+            'INSERT INTO submissions (id, team_id, phase_id, submission_data, status, submitted_at) VALUES (?, ?, ?, ?, ?, ?)',
+            [id, team_id, phase_id, jsonStr, 'submitted', new Date().toISOString()]
+        );
+        res.json({ id });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// Admin Users Management
+router.get('/admin/users', requireRole('admin'), async (req, res) => {
+    try {
+        const users = await db.query(`
+            SELECT u.id, u.email, u.created_at, p.full_name, p.avatar_url,
+                   r.role, r.approved, r.id as role_id
+            FROM users u
+            LEFT JOIN profiles p ON u.id = p.user_id
+            LEFT JOIN user_roles r ON u.id = r.user_id
+            ORDER BY u.created_at DESC
+        `);
+        res.json(users);
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+router.post('/admin/users', requireRole('admin'), async (req, res) => {
+    try {
+        const bcrypt = require('bcrypt');
+        const { email, password, full_name, role, approved } = req.body;
+        if (!email) return res.status(400).json({ error: 'Email is required' });
+        const normalizedEmail = String(email).trim().toLowerCase();
+        const existing = await db.getOne('SELECT id FROM users WHERE LOWER(email) = LOWER(?)', [normalizedEmail]);
+        if (existing) return res.status(400).json({ error: 'User already exists' });
+        const id = crypto.randomUUID();
+        const hash = await bcrypt.hash(password || 'BrainoHack@2024', 10);
+        await db.execute('INSERT INTO users (id, email, password_hash) VALUES (?, ?, ?)', [id, normalizedEmail, hash]);
+        await db.execute('INSERT INTO profiles (id, user_id, full_name) VALUES (?, ?, ?)', [crypto.randomUUID(), id, full_name || normalizedEmail.split('@')[0]]);
+
+        const isApproved = approved !== undefined ? (approved ? 1 : 0) : 1;
+        await db.execute('INSERT INTO user_roles (id, user_id, role, approved) VALUES (?, ?, ?, ?)', [crypto.randomUUID(), id, role || 'student', isApproved]);
+        res.json({ id });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+router.put('/admin/users/:id', requireRole('admin'), async (req, res) => {
+    try {
+        const { full_name, role, approved } = req.body;
+        if (full_name !== undefined) await db.execute('UPDATE profiles SET full_name = ? WHERE user_id = ?', [full_name, req.params.id]);
+        if (role !== undefined || approved !== undefined) {
+            const existing = await db.getOne('SELECT id, role, approved FROM user_roles WHERE user_id = ?', [req.params.id]);
+            const targetRole = role !== undefined ? role : (existing ? existing.role : 'student');
+            let targetApproved;
+            if (approved !== undefined) {
+                targetApproved = approved ? 1 : 0;
+            } else if (existing) {
+                targetApproved = existing.approved;
+            } else {
+                targetApproved = (targetRole === 'admin' || targetRole === 'student') ? 1 : 0;
+            }
+
+            if (existing) {
+                await db.execute('UPDATE user_roles SET role = ?, approved = ? WHERE user_id = ?', [targetRole, targetApproved, req.params.id]);
+            } else {
+                await db.execute('INSERT INTO user_roles (id, user_id, role, approved) VALUES (?, ?, ?, ?)', [crypto.randomUUID(), req.params.id, targetRole, targetApproved]);
+            }
+        }
+        res.json({ success: true });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+router.put('/admin/users/:id/approve', requireRole('admin'), async (req, res) => {
+    try {
+        await db.execute('UPDATE user_roles SET approved = 1 WHERE user_id = ?', [req.params.id]);
+        res.json({ success: true });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+router.put('/admin/users/:id/revoke', requireRole('admin'), async (req, res) => {
+    try {
+        await db.execute('UPDATE user_roles SET approved = 0 WHERE user_id = ?', [req.params.id]);
+        res.json({ success: true });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+router.delete('/admin/users/:id', requireRole('admin'), async (req, res) => {
+    try {
+        await db.execute('DELETE FROM users WHERE id = ?', [req.params.id]);
+        res.json({ success: true });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// Users Roles
+router.get('/users/roles', requireRole('admin'), async (req, res) => {
+    try {
+        const roles = await db.query(`
+            SELECT r.*, p.full_name, p.avatar_url, u.email 
+            FROM user_roles r 
+            LEFT JOIN profiles p ON r.user_id = p.user_id 
+            LEFT JOIN users u ON r.user_id = u.id 
+            ORDER BY r.created_at DESC
+        `);
+        res.json(roles);
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+router.get('/users/jury/approved', requireRole('admin'), async (req, res) => {
+    try {
+        const juryUsers = await db.query(`
+            SELECT r.user_id, p.full_name, u.email 
+            FROM user_roles r 
+            LEFT JOIN profiles p ON r.user_id = p.user_id 
+            LEFT JOIN users u ON r.user_id = u.id 
+            WHERE r.role = 'jury' AND r.approved = 1
+        `);
+        res.json(juryUsers);
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+router.put('/users/roles/:id/approve', requireRole('admin'), async (req, res) => {
+    try {
+        await db.execute('UPDATE user_roles SET approved = 1 WHERE id = ?', [req.params.id]);
+        res.json({ success: true });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+router.delete('/users/roles/:id', requireRole('admin'), async (req, res) => {
+    try {
+        await db.execute('DELETE FROM user_roles WHERE id = ?', [req.params.id]);
+        res.json({ success: true });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// Join Requests
+router.get('/join-requests', requireRole('admin'), async (req, res) => {
+    try {
+        const { hackathon_id } = req.query;
+        let sql = `SELECT r.*, h.name as hackathon_name, p.full_name, p.avatar_url, u.email,
+                   (SELECT name FROM teams WHERE hackathon_id = r.hackathon_id AND created_by = r.user_id LIMIT 1) as team_name
+                   FROM hackathon_join_requests r 
+                   LEFT JOIN hackathons h ON r.hackathon_id = h.id 
+                   LEFT JOIN profiles p ON r.user_id = p.user_id 
+                   LEFT JOIN users u ON r.user_id = u.id
+                   ORDER BY r.created_at DESC`;
+        let params = [];
+        if (hackathon_id) {
+            sql = `SELECT r.*, h.name as hackathon_name, p.full_name, p.avatar_url, u.email,
+                   (SELECT name FROM teams WHERE hackathon_id = r.hackathon_id AND created_by = r.user_id LIMIT 1) as team_name
+                   FROM hackathon_join_requests r 
+                   LEFT JOIN hackathons h ON r.hackathon_id = h.id 
+                   LEFT JOIN profiles p ON r.user_id = p.user_id 
+                   LEFT JOIN users u ON r.user_id = u.id
+                   WHERE r.hackathon_id = ? 
+                   ORDER BY r.created_at DESC`;
+            params = [hackathon_id];
+        }
+        res.json(await db.query(sql, params));
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+router.get('/my-join-requests', async (req, res) => {
+    try {
+        const sql = 'SELECT r.*, h.name, h.description, h.start_date, h.end_date, h.is_active FROM hackathon_join_requests r LEFT JOIN hackathons h ON r.hackathon_id = h.id WHERE r.user_id = ?';
+        res.json(await db.query(sql, [req.user.id]));
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+router.post('/join-requests', requireRole('student'), async (req, res) => {
+    try {
+        const { hackathon_id } = req.body;
+        if (!hackathon_id) return res.status(400).json({ error: 'hackathon_id is required' });
+        const hack = await db.getOne('SELECT id, is_active FROM hackathons WHERE id = ?', [hackathon_id]);
+        if (!hack || !hack.is_active) return res.status(400).json({ error: 'Hackathon is not active.' });
+        const id = crypto.randomUUID();
+        await db.execute('INSERT INTO hackathon_join_requests (id, hackathon_id, user_id) VALUES (?, ?, ?)', [id, hackathon_id, req.user.id]);
+        res.json({ id });
+    } catch (e) {
+        if (e.message.includes('UNIQUE constraint failed')) {
+            return res.status(400).json({ error: 'duplicate join request' });
+        }
+        res.status(500).json({ error: e.message });
+    }
+});
+router.delete('/join-requests/:id', async (req, res) => {
+    try {
+        const existing = await db.getOne('SELECT user_id FROM hackathon_join_requests WHERE id = ?', [req.params.id]);
+        if (!existing) return res.status(404).json({ error: 'Join request not found' });
+        if (req.user.role !== 'admin' && existing.user_id !== req.user.id) {
+            return res.status(403).json({ error: 'Not authorized to cancel this request.' });
+        }
+        await db.execute('DELETE FROM hackathon_join_requests WHERE id = ?', [req.params.id]);
+        res.json({ success: true });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+router.put('/join-requests/:id', requireRole('admin'), async (req, res) => {
+    try {
+        const { status, rejection_reason } = req.body;
+        if (!['approved', 'rejected', 'pending'].includes(status)) {
+            return res.status(400).json({ error: 'Invalid status' });
+        }
+        await db.execute('UPDATE hackathon_join_requests SET status = ?, rejection_reason = ? WHERE id = ?', [status, rejection_reason || null, req.params.id]);
+        try {
+            const req_row = await db.getOne('SELECT r.user_id, h.name as hackathon_name FROM hackathon_join_requests r LEFT JOIN hackathons h ON r.hackathon_id = h.id WHERE r.id = ?', [req.params.id]);
+            if (req_row) {
+                const notifId = crypto.randomUUID();
+                const isApproved = status === 'approved';
+                await db.execute('INSERT INTO notifications (id, user_id, title, message, type) VALUES (?, ?, ?, ?, ?)', [
+                    notifId, req_row.user_id,
+                    isApproved ? '🎉 Application Approved!' : '❌ Application Update',
+                    isApproved ? `Your request to join "${req_row.hackathon_name}" has been approved. You can now create or join a team!`
+                        : `Your request for "${req_row.hackathon_name}" was not approved.${rejection_reason ? ' Reason: ' + rejection_reason : ''}`,
+                    isApproved ? 'success' : 'warning'
+                ]);
+            }
+        } catch (_) { }
+        res.json({ success: true });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// Jury Assignments (legacy)
+router.get('/jury-assignments', requireRole('admin'), async (req, res) => {
+    try {
+        const { hackathon_id } = req.query;
+        let sql = 'SELECT a.*, d.name as domain_name, h.name as hackathon_name, p.full_name as profile_name FROM jury_assignments a LEFT JOIN domains d ON a.domain_id = d.id LEFT JOIN hackathons h ON a.hackathon_id = h.id LEFT JOIN profiles p ON a.user_id = p.user_id ORDER BY a.created_at DESC';
+        let params = [];
+        if (hackathon_id) { sql = 'SELECT a.*, d.name as domain_name, h.name as hackathon_name, p.full_name as profile_name FROM jury_assignments a LEFT JOIN domains d ON a.domain_id = d.id LEFT JOIN hackathons h ON a.hackathon_id = h.id LEFT JOIN profiles p ON a.user_id = p.user_id WHERE a.hackathon_id = ? ORDER BY a.created_at DESC'; params = [hackathon_id]; }
+        res.json(await db.query(sql, params));
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+router.post('/jury-assignments', requireRole('admin'), async (req, res) => {
+    try {
+        const id = crypto.randomUUID();
+        const { hackathon_id, user_id, domain_id, team_start_range, team_end_range } = req.body;
+        await db.execute('INSERT INTO jury_assignments (id, hackathon_id, user_id, domain_id, team_start_range, team_end_range) VALUES (?, ?, ?, ?, ?, ?)',
+            [id, hackathon_id, user_id, domain_id, team_start_range || null, team_end_range || null]);
+        res.json({ id });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+router.delete('/jury-assignments/:id', requireRole('admin'), async (req, res) => {
+    try {
+        await db.execute('DELETE FROM jury_assignments WHERE id = ?', [req.params.id]);
+        res.json({ success: true });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+router.get('/my-jury-assignments', requireRole('jury'), async (req, res) => {
+    try {
+        const sql = 'SELECT a.*, d.name as domain_name, h.name as hackathon_name FROM jury_assignments a LEFT JOIN domains d ON a.domain_id = d.id LEFT JOIN hackathons h ON a.hackathon_id = h.id WHERE a.user_id = ? ORDER BY a.created_at DESC';
+        const assignments = await db.query(sql, [req.user.id]);
+        res.json(assignments);
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// Evaluations
+router.post('/evaluations', requireRole('jury'), async (req, res) => {
+    try {
+        const { submission_id, phase_id, scores_json, total_score, feedback, submission_status } = req.body;
+        if (!submission_id || !phase_id) {
+            return res.status(400).json({ error: 'submission_id and phase_id are required' });
+        }
+
+        const submission = await db.getOne(
+            `SELECT s.*, t.hackathon_id, h.results_locked 
+             FROM submissions s 
+             JOIN teams t ON s.team_id = t.id 
+             JOIN hackathons h ON t.hackathon_id = h.id 
+             WHERE s.id = ?`,
+            [submission_id]
+        );
+        if (!submission) return res.status(404).json({ error: 'Submission not found' });
+        if (submission.results_locked) {
+            return res.status(403).json({ error: 'Results are locked for this hackathon. Evaluations are disabled.' });
+        }
+
+        const assigned = await db.getOne(
+            'SELECT id FROM team_jury_assignments WHERE jury_user_id = ? AND team_id = ?',
+            [req.user.id, submission.team_id]
+        );
+        if (!assigned) {
+            return res.status(403).json({ error: 'You are not assigned to evaluate this team.' });
+        }
+
+        const finalFeedback = submission_status === 'rejected' && feedback && !/^\[REJECTED\]/i.test(feedback)
+            ? `[REJECTED] ${feedback}`
+            : (feedback || null);
+
+        if (submission_status === 'rejected') {
+            await db.execute('UPDATE submissions SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', ['rejected', submission_id]);
+        } else if (submission.status === 'rejected' && submission_status === 'submitted') {
+            await db.execute('UPDATE submissions SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', ['submitted', submission_id]);
+        }
+
+        const existing = await db.getOne('SELECT id FROM evaluations WHERE submission_id = ? AND jury_user_id = ?', [submission_id, req.user.id]);
+        if (existing) {
+            await db.execute(
+                'UPDATE evaluations SET phase_id = ?, scores_json = ?, total_score = ?, feedback = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+                [phase_id, JSON.stringify(scores_json || {}), total_score || 0, finalFeedback, existing.id]
+            );
+            return res.json({ id: existing.id, updated: true });
+        }
+        const id = crypto.randomUUID();
+        await db.execute(
+            'INSERT INTO evaluations (id, submission_id, jury_user_id, phase_id, scores_json, total_score, feedback) VALUES (?, ?, ?, ?, ?, ?, ?)',
+            [id, submission_id, req.user.id, phase_id, JSON.stringify(scores_json || {}), total_score || 0, finalFeedback]
+        );
+        res.json({ id });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// ====== SUBMISSIONS UPDATE ======
+router.put('/submissions/:id', requireRole('student', 'admin'), async (req, res) => {
+    try {
+        const sub = await db.getOne('SELECT s.*, p.end_date FROM submissions s LEFT JOIN phases p ON s.phase_id = p.id WHERE s.id = ?', [req.params.id]);
+        if (!sub) return res.status(404).json({ error: 'Submission not found' });
+
+        if (req.user.role === 'student') {
+            const member = await db.getOne('SELECT id FROM team_members WHERE team_id = ? AND user_id = ?', [sub.team_id, req.user.id]);
+            if (!member) return res.status(403).json({ error: 'You are not a member of this team.' });
+            if (sub.end_date && new Date(sub.end_date).getTime() < Date.now()) {
+                return res.status(400).json({ error: 'This phase deadline has passed.' });
+            }
+        }
+
+        const { submission_data, status } = req.body;
+        const updates = [], vals = [];
+        if (submission_data !== undefined) {
+            updates.push('submission_data = ?');
+            vals.push(typeof submission_data === 'string' ? submission_data : JSON.stringify(submission_data));
+        }
+        if (status !== undefined) {
+            if (req.user.role === 'student' && !['draft', 'submitted'].includes(status)) {
+                return res.status(403).json({ error: 'Invalid status update' });
+            }
+            updates.push('status = ?');
+            vals.push(status);
+        }
+        updates.push('submitted_at = CURRENT_TIMESTAMP', 'updated_at = CURRENT_TIMESTAMP');
+        await db.execute(`UPDATE submissions SET ${updates.join(', ')} WHERE id = ?`, [...vals, req.params.id]);
+        res.json({ success: true });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ====== TEAM MEMBERS QUERY ======
+router.get('/team-members', async (req, res) => {
+    try {
+        const { team_id } = req.query;
+        if (!team_id) return res.json([]);
+        const members = await db.query(
+            `SELECT tm.id, tm.user_id, tm.is_leader, tm.joined_at, p.full_name, p.avatar_url 
+             FROM team_members tm LEFT JOIN profiles p ON tm.user_id = p.user_id WHERE tm.team_id = ?`,
+            [team_id]
+        );
+        res.json(members.map(m => ({ ...m, is_leader: m.is_leader === 1 })));
+    } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ====== EVALUATIONS QUERY ======
+router.get('/evaluations', async (req, res) => {
+    try {
+        const { submission_id } = req.query;
+        if (req.user.role === 'student') {
+            if (!submission_id) return res.json([]);
+            const sub = await db.getOne(
+                'SELECT s.team_id, h.feedback_visible FROM submissions s JOIN teams t ON s.team_id = t.id JOIN hackathons h ON t.hackathon_id = h.id WHERE s.id = ?',
+                [submission_id]
+            );
+            if (!sub) return res.json([]);
+            const member = await db.getOne('SELECT id FROM team_members WHERE team_id = ? AND user_id = ?', [sub.team_id, req.user.id]);
+            if (!member) return res.status(403).json({ error: 'Not authorized' });
+            if (sub.feedback_visible === 0) return res.json([]);
+            return res.json(await db.query('SELECT id, submission_id, phase_id, feedback, created_at FROM evaluations WHERE submission_id = ? ORDER BY created_at DESC', [submission_id]));
+        }
+
+        if (req.user.role === 'jury') {
+            if (!req.user.approved) return res.status(403).json({ error: 'Jury approval pending.' });
+            if (submission_id) {
+                return res.json(await db.query('SELECT * FROM evaluations WHERE submission_id = ? AND jury_user_id = ? ORDER BY created_at DESC', [submission_id, req.user.id]));
+            }
+            return res.json(await db.query('SELECT * FROM evaluations WHERE jury_user_id = ? ORDER BY created_at DESC', [req.user.id]));
+        }
+
+        let sql = 'SELECT * FROM evaluations ORDER BY created_at DESC', params = [];
+        if (submission_id) { sql = 'SELECT * FROM evaluations WHERE submission_id = ? ORDER BY created_at DESC'; params = [submission_id]; }
+        res.json(await db.query(sql, params));
+    } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ====== LEADERBOARD ======
+router.get('/leaderboard', async (req, res) => {
+    try {
+        const { hackathon_id } = req.query;
+        if (!hackathon_id) return res.json([]);
+
+        const hackathon = await db.getOne('SELECT * FROM hackathons WHERE id = ?', [hackathon_id]);
+        if (!hackathon) return res.json([]);
+
+        const isStudent = req.user.role === 'student';
+        if (isStudent && !hackathon.leaderboard_published) {
+            return res.json([]);
+        }
+
+        const sql = `
+            SELECT t.id, t.name, t.domain_id, d.name as domain_name,
+                   COALESCE(ROUND(AVG(CAST(e.total_score AS FLOAT)), 2), 0) as avg_score,
+                   COUNT(DISTINCT e.id) as eval_count
+            FROM teams t
+            LEFT JOIN domains d ON t.domain_id = d.id
+            LEFT JOIN submissions s ON s.team_id = t.id
+            LEFT JOIN evaluations e ON e.submission_id = s.id
+            WHERE t.hackathon_id = ?
+            GROUP BY t.id, t.name, t.domain_id, d.name
+            ORDER BY CASE WHEN AVG(e.total_score) IS NULL THEN 1 ELSE 0 END, avg_score DESC, t.name ASC`;
+        const teams = await db.query(sql, [hackathon_id]);
+
+        const phaseRows = await db.query(`
+            SELECT s.team_id, p.id as phase_id, p.name as phase_name, p.sort_order,
+                   COALESCE(ROUND(AVG(CAST(e.total_score AS FLOAT)), 2), 0) as score
+            FROM submissions s
+            JOIN phases p ON s.phase_id = p.id
+            JOIN evaluations e ON e.submission_id = s.id
+            WHERE p.hackathon_id = ?
+            GROUP BY s.team_id, p.id, p.name, p.sort_order
+            ORDER BY p.sort_order
+        `, [hackathon_id]);
+
+        const hideScores = isStudent && !hackathon.marks_visible;
+        const showPhaseScores = !hideScores && (!isStudent || !!hackathon.phase_scores_visible);
+
+        res.json(teams.map(t => ({
+            ...t,
+            avg_score: hideScores ? null : t.avg_score,
+            domains: { name: t.domain_name },
+            phase_scores: showPhaseScores
+                ? phaseRows.filter(ps => ps.team_id === t.id).map(ps => ({ phase_id: ps.phase_id, phase_name: ps.phase_name, score: ps.score }))
+                : []
+        })));
+    } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ====== NOTIFICATIONS ======
+router.get('/notifications', async (req, res) => {
+    try {
+        res.json(await db.query('SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 50', [req.user.id]));
+    } catch (e) { res.status(500).json({ error: e.message }); }
+});
+router.put('/notifications/read-all', async (req, res) => {
+    try {
+        await db.execute('UPDATE notifications SET is_read = 1 WHERE user_id = ?', [req.user.id]);
+        res.json({ success: true });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+});
+router.put('/notifications/:id/read', async (req, res) => {
+    try {
+        await db.execute('UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?', [req.params.id, req.user.id]);
+        res.json({ success: true });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+});
+router.post('/notifications', requireRole('admin'), async (req, res) => {
+    try {
+        const { user_id, title, message, type } = req.body;
+        const id = crypto.randomUUID();
+        await db.execute('INSERT INTO notifications (id, user_id, title, message, type) VALUES (?, ?, ?, ?, ?)', [id, user_id, title, message, type || 'info']);
+        res.json({ id });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ====== BULK UPLOAD ======
+router.post('/admin/bulk-upload', requireRole('admin'), async (req, res) => {
+    try {
+        const { hackathon_id, participants } = req.body;
+        if (!hackathon_id || !Array.isArray(participants)) return res.status(400).json({ error: 'Missing fields' });
+        const bcrypt = require('bcrypt');
+        const defaultHash = await bcrypt.hash('BrainoHack@2024', 10);
+        let created = 0; const errors = [];
+        for (const p of participants) {
+            try {
+                const { name, email: rawEmail, team: teamName, domain: domainName } = p;
+                const email = String(rawEmail || '').trim().toLowerCase();
+                if (!email) continue;
+                let user = await db.getOne('SELECT id FROM users WHERE LOWER(email) = LOWER(?)', [email]);
+                if (!user) {
+                    const uid = crypto.randomUUID();
+                    await db.execute('INSERT INTO users (id, email, password_hash) VALUES (?, ?, ?)', [uid, email, defaultHash]);
+                    await db.execute('INSERT INTO profiles (id, user_id, full_name) VALUES (?, ?, ?)', [crypto.randomUUID(), uid, name || email.split('@')[0]]);
+                    await db.execute('INSERT INTO user_roles (id, user_id, role, approved) VALUES (?, ?, ?, 1)', [crypto.randomUUID(), uid, 'student']);
+                    user = { id: uid };
+                }
+                const existingReq = await db.getOne('SELECT id FROM hackathon_join_requests WHERE hackathon_id = ? AND user_id = ?', [hackathon_id, user.id]);
+                if (!existingReq) {
+                    await db.execute('INSERT INTO hackathon_join_requests (id, hackathon_id, user_id, status) VALUES (?, ?, ?, ?)', [crypto.randomUUID(), hackathon_id, user.id, 'approved']);
+                } else {
+                    await db.execute('UPDATE hackathon_join_requests SET status = ? WHERE id = ?', ['approved', existingReq.id]);
+                }
+                let domain = null;
+                if (domainName) {
+                    domain = await db.getOne('SELECT id FROM domains WHERE hackathon_id = ? AND LOWER(name) = LOWER(?)', [hackathon_id, domainName]);
+                    if (!domain) {
+                        const did = crypto.randomUUID();
+                        await db.execute('INSERT INTO domains (id, hackathon_id, name) VALUES (?, ?, ?)', [did, hackathon_id, domainName]);
+                        domain = { id: did };
+                    }
+                }
+                let team = null;
+                let isNewTeam = false;
+                if (teamName) {
+                    team = await db.getOne('SELECT id FROM teams WHERE hackathon_id = ? AND LOWER(name) = LOWER(?)', [hackathon_id, teamName]);
+                    if (!team) {
+                        const tid = crypto.randomUUID();
+                        await db.execute('INSERT INTO teams (id, name, hackathon_id, domain_id, created_by) VALUES (?, ?, ?, ?, ?)', [tid, teamName, hackathon_id, domain?.id || null, user.id]);
+                        team = { id: tid };
+                        isNewTeam = true;
+                    }
+                }
+                if (team) {
+                    const isMember = await db.getOne('SELECT id FROM team_members WHERE team_id = ? AND user_id = ?', [team.id, user.id]);
+                    if (!isMember) {
+                        await db.execute(
+                            'INSERT INTO team_members (id, team_id, user_id, is_leader, email) VALUES (?, ?, ?, ?, ?)',
+                            [crypto.randomUUID(), team.id, user.id, isNewTeam ? 1 : 0, email]
+                        );
+                    }
+                }
+                created++;
+            } catch (err) { errors.push({ email: p.email, error: err.message }); }
+        }
+        res.json({ created, errors });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ====== REASSIGN PARTICIPANTS ======
+router.post('/admin/reassign-participants', requireRole('admin'), async (req, res) => {
+    try {
+        const { source_hackathon_id, target_hackathon_id } = req.body;
+        const sourceTeams = await db.query('SELECT * FROM teams WHERE hackathon_id = ?', [source_hackathon_id]);
+        if (!sourceTeams.length) return res.status(404).json({ error: 'No teams in source hackathon' });
+        let copiedTeams = 0, copiedMembers = 0;
+        for (const team of sourceTeams) {
+            const tid = crypto.randomUUID();
+            await db.execute('INSERT INTO teams (id, name, hackathon_id, domain_id, created_by) VALUES (?, ?, ?, ?, ?)', [tid, team.name, target_hackathon_id, team.domain_id, team.created_by]);
+            copiedTeams++;
+            const members = await db.query('SELECT * FROM team_members WHERE team_id = ?', [team.id]);
+            for (const m of members) {
+                try {
+                    await db.execute(
+                        'INSERT INTO team_members (id, team_id, user_id, is_leader, college_name, phone, department, email, country_code) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                        [crypto.randomUUID(), tid, m.user_id, m.is_leader, m.college_name, m.phone, m.department, m.email, m.country_code]
+                    );
+                    copiedMembers++;
+                } catch (_) { }
+            }
+        }
+        res.json({ copiedTeams, copiedMembers });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ====== TEAM JURY ASSIGNMENTS (Direct) ======
+router.get('/team-jury-assignments', requireRole('admin'), async (req, res) => {
+    try {
+        const { hackathon_id } = req.query;
+        const where = hackathon_id ? 'WHERE tja.hackathon_id = ?' : '';
+        const params = hackathon_id ? [hackathon_id] : [];
+        const rows = await db.query(`
+            SELECT tja.id, tja.hackathon_id, tja.jury_user_id, tja.team_id, tja.created_at,
+                   pj.full_name as jury_name, t.name as team_name,
+                   d.name as domain_name, h.name as hackathon_name
+            FROM team_jury_assignments tja
+            LEFT JOIN profiles pj ON tja.jury_user_id = pj.user_id
+            LEFT JOIN teams t ON tja.team_id = t.id
+            LEFT JOIN domains d ON t.domain_id = d.id
+            LEFT JOIN hackathons h ON tja.hackathon_id = h.id
+            ${where} ORDER BY pj.full_name, t.name`, params);
+        res.json(rows);
+    } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+router.post('/team-jury-assignments', requireRole('admin'), async (req, res) => {
+    try {
+        const { hackathon_id, jury_user_id, team_id } = req.body;
+        if (!hackathon_id || !jury_user_id || !team_id)
+            return res.status(400).json({ error: 'hackathon_id, jury_user_id and team_id are required' });
+        const existing = await db.getOne(
+            'SELECT id FROM team_jury_assignments WHERE jury_user_id = ? AND team_id = ?', [jury_user_id, team_id]);
+        if (existing) return res.status(409).json({ error: 'Team already assigned to this jury member' });
+        const id = crypto.randomUUID();
+        await db.execute(
+            'INSERT INTO team_jury_assignments (id, hackathon_id, jury_user_id, team_id) VALUES (?, ?, ?, ?)',
+            [id, hackathon_id, jury_user_id, team_id]);
+        res.json({ id });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+router.delete('/team-jury-assignments/:id', requireRole('admin'), async (req, res) => {
+    try {
+        await db.execute('DELETE FROM team_jury_assignments WHERE id = ?', [req.params.id]);
+        res.json({ success: true });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// Jury sees their assigned teams with phases + submissions + evaluations
+router.get('/my-assigned-teams', requireRole('jury'), async (req, res) => {
+    try {
+        const userId = req.user.id;
+        const teams = await db.query(`
+            SELECT t.id as team_id, t.name as team_name, t.hackathon_id,
+                   d.name as domain_name, d.evaluation_schema, h.name as hackathon_name,
+                   h.results_locked
+            FROM team_jury_assignments tja
+            JOIN teams t ON tja.team_id = t.id
+            LEFT JOIN domains d ON t.domain_id = d.id
+            LEFT JOIN hackathons h ON t.hackathon_id = h.id
+            WHERE tja.jury_user_id = ? ORDER BY t.name`, [userId]);
+
+        const result = [];
+        for (const team of teams) {
+            const phases = await db.query(
+                'SELECT * FROM phases WHERE hackathon_id = ? ORDER BY sort_order', [team.hackathon_id]);
+            const members = await db.query(`
+                SELECT tm.user_id, tm.is_leader, p.full_name
+                FROM team_members tm LEFT JOIN profiles p ON tm.user_id = p.user_id
+                WHERE tm.team_id = ?`, [team.team_id]);
+            const phaseData = [];
+            for (const phase of phases) {
+                const submission = await db.getOne(
+                    'SELECT * FROM submissions WHERE team_id = ? AND phase_id = ?', [team.team_id, phase.id]);
+                let evaluation = null;
+                if (submission) {
+                    evaluation = await db.getOne(
+                        'SELECT * FROM evaluations WHERE submission_id = ? AND jury_user_id = ?', [submission.id, userId]);
+                }
+                let parsedScores = {};
+                if (evaluation && evaluation.scores_json) {
+                    try { parsedScores = JSON.parse(evaluation.scores_json); } catch (_) { }
+                }
+                phaseData.push({ ...phase, submission: submission || null, evaluation: evaluation || null, scores_json: parsedScores });
+            }
+            result.push({
+                team_id: team.team_id, team_name: team.team_name,
+                hackathon_id: team.hackathon_id, hackathon_name: team.hackathon_name,
+                results_locked: team.results_locked === 1,
+                domain_name: team.domain_name, evaluation_schema: team.evaluation_schema,
+                members: members.map(m => ({ ...m, is_leader: m.is_leader === 1 })),
+                phases: phaseData
+            });
+        }
+        res.json(result);
+    } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ====== PHASE TASKS ======
+router.get('/phase-tasks', async (req, res) => {
+    try {
+        const { phase_id } = req.query;
+        let sql = 'SELECT * FROM phase_tasks ORDER BY sort_order, created_at';
+        let params = [];
+        if (phase_id) {
+            sql = 'SELECT * FROM phase_tasks WHERE phase_id = ? ORDER BY sort_order, created_at';
+            params = [phase_id];
+        }
+        res.json(await db.query(sql, params));
+    } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+router.post('/phase-tasks', requireRole('admin'), async (req, res) => {
+    try {
+        const id = crypto.randomUUID();
+        const { phase_id, title, description, task_type, is_required, sort_order } = req.body;
+        await db.execute(
+            'INSERT INTO phase_tasks (id, phase_id, title, description, task_type, is_required, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?)',
+            [id, phase_id, title, description || '', task_type || 'document', is_required === false ? 0 : 1, sort_order || 0]
+        );
+        res.json({ id, phase_id, title });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+router.delete('/phase-tasks/:id', requireRole('admin'), async (req, res) => {
+    try {
+        await db.execute('DELETE FROM phase_tasks WHERE id = ?', [req.params.id]);
+        res.json({ success: true });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ====== TASK SUBMISSIONS ======
+router.get('/task-submissions', async (req, res) => {
+    try {
+        const { team_id, task_id } = req.query;
+        let sql = 'SELECT * FROM task_submissions ORDER BY submitted_at DESC';
+        let params = [];
+        if (team_id && task_id) {
+            sql = 'SELECT * FROM task_submissions WHERE team_id = ? AND task_id = ?';
+            params = [team_id, task_id];
+        } else if (team_id) {
+            sql = 'SELECT * FROM task_submissions WHERE team_id = ?';
+            params = [team_id];
+        }
+        res.json(await db.query(sql, params));
+    } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+router.post('/task-submissions', requireRole('student', 'admin'), async (req, res) => {
+    try {
+        const id = crypto.randomUUID();
+        const { task_id, team_id, content_url, content_text, status } = req.body;
+        if (req.user.role === 'student') {
+            const member = await db.getOne('SELECT id FROM team_members WHERE team_id = ? AND user_id = ?', [team_id, req.user.id]);
+            if (!member) return res.status(403).json({ error: 'Not authorized' });
+        }
+        const existing = await db.getOne('SELECT id FROM task_submissions WHERE task_id = ? AND team_id = ?', [task_id, team_id]);
+        if (existing) {
+            await db.execute(
+                'UPDATE task_submissions SET content_url = ?, content_text = ?, status = ?, submitted_at = CURRENT_TIMESTAMP WHERE id = ?',
+                [content_url || null, content_text || null, status || 'submitted', existing.id]
+            );
+            res.json({ id: existing.id, updated: true });
+        } else {
+            await db.execute(
+                'INSERT INTO task_submissions (id, task_id, team_id, content_url, content_text, status) VALUES (?, ?, ?, ?, ?, ?)',
+                [id, task_id, team_id, content_url || null, content_text || null, status || 'submitted']
+            );
+            res.json({ id, created: true });
+        }
+    } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+module.exports = router;
